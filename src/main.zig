@@ -216,6 +216,7 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
                 .inject_script = opts.inject_script,
                 .wait_selector = opts.wait_selector,
                 .dump_mode = opts.dump,
+                .png_mode = opts.png_mode,
                 .selector = opts.dump_selector,
                 .fail_on_http_error = opts.fail_on_http_error,
                 .markdown_alternate = opts.markdown_alternate,
@@ -228,7 +229,8 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
                 .json = opts.json,
             };
 
-            var writer = std.Io.File.stdout().writerStreaming(lp.io, &.{});
+            var buf: [64 * 1024]u8 = undefined;
+            var writer = std.Io.File.stdout().writerStreaming(lp.io, &buf);
             if (opts.dump != null or opts.json) {
                 fetch_opts.writer = &writer.interface;
             }

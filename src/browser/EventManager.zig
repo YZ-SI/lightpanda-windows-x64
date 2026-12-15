@@ -84,7 +84,7 @@ pub fn getHandler(self: *EventManager, target: *EventTarget, typ: []const u8) ?j
         .node => target.subtype(Node).ownerFrame(self.frame) orelse self.frame,
         .window => blk: {
             const window = target.subtype(Window);
-            break :blk if (window._closed) self.frame else window._frame;
+            break :blk if (window._closed) self.frame else window._frame.get() orelse self.frame;
         },
         else => self.frame,
     };
@@ -139,7 +139,7 @@ const DispatchError = EventManagerBase.DispatchError;
 
 pub fn dispatch(self: *EventManager, target: *EventTarget, event: *Event) DispatchError!void {
     event.acquireRef();
-    defer _ = event.releaseRef(self.frame.page);
+    defer _ = event.releaseRef(self.frame.page_group);
 
     // Increment event count for Event Timing API
     self.frame.window._performance._event_counts.increment(event._type_string.str());
@@ -162,7 +162,7 @@ pub fn dispatch(self: *EventManager, target: *EventTarget, event: *Event) Dispat
 /// called preventDefault().
 pub fn dispatchCancelable(self: *EventManager, target: *EventTarget, event: *Event) DispatchError!bool {
     event.acquireRef();
-    defer event.releaseRef(self.frame.page);
+    defer event.releaseRef(self.frame.page_group);
     try self.dispatch(target, event);
     return event.getDefaultPrevented();
 }
@@ -230,7 +230,10 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
         ls.deinit();
     }
 
-    const activation_state = try ActivationState.create(event, target, frame);
+    // Listeners can reparent the clicked node. Both pre-activation and the
+    // default action belong to the invoker selected before dispatch.
+    const activation_target = Frame.user_input.findClickActivationTarget(target, event);
+    const activation_state = if (activation_target) |node| try ActivationState.create(node, frame) else null;
 
     var path_len: usize = 0;
     var node_path_len: usize = 0;
@@ -273,17 +276,10 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
         // Execute default action if not prevented
         if (event._prevent_default) {
             // can't return in a defer (╯°□°)╯︵ ┻━┻
-        } else if (event._type_string.eql(comptime .wrap("click"))) {
-            // Per spec, only a MouseEvent "click" is an activation event, and
-            // the activation target is the nearest inclusive ancestor with
-            // activation behavior (ancestors only for bubbling events).
-            if (event.is(MouseEvent) != null) {
-                if (Frame.user_input.findClickActivationTarget(target, event)) |activation_target| {
-                    Frame.user_input.handleClick(frame, activation_target, target, event._is_trusted) catch |err| {
-                        log.debug(.event, "frame.click", .{ .err = err });
-                    };
-                }
-            }
+        } else if (activation_target) |node| {
+            Frame.user_input.handleClick(frame, node, target, event._is_trusted) catch |err| {
+                log.debug(.event, "frame.click", .{ .err = err });
+            };
         } else if (event._type_string.eql(comptime .wrap("keydown"))) {
             Frame.user_input.handleKeydown(frame, target, event) catch |err| {
                 log.debug(.event, "frame.keydown", .{ .err = err });
@@ -739,28 +735,20 @@ fn isAncestorOrSelf(ancestor: *Node, node: *Node) bool {
 // then both inputs have to revert to their original values.
 const ActivationState = struct {
     old_checked: bool,
+    old_indeterminate: bool,
     input: *Element.Html.Input,
     previously_checked_radio: ?*Input,
 
     const Input = Element.Html.Input;
 
-    fn create(event: *Event, target: *Node, frame: *Frame) !?ActivationState {
-        if (event._type_string.eql(comptime .wrap("click")) == false) {
-            return null;
-        }
-
-        // Per spec, only a MouseEvent "click" is an activation event.
-        if (event.is(@import("webapi/event/MouseEvent.zig")) == null) {
-            return null;
-        }
-
-        const activation_node = Frame.user_input.findClickActivationTarget(target, event) orelse return null;
-        const input = activation_node.is(Element.Html.Input) orelse return null;
+    fn create(target: *Node, frame: *Frame) !?ActivationState {
+        const input = target.is(Element.Html.Input) orelse return null;
         if (input._input_type != .checkbox and input._input_type != .radio) {
             return null;
         }
 
         const old_checked = input._checked;
+        const old_indeterminate = input._indeterminate;
         var previously_checked_radio: ?*Element.Html.Input = null;
 
         // For radio buttons, find the currently checked radio in the group
@@ -771,10 +759,15 @@ const ActivationState = struct {
         // Toggle checkbox or check radio (which unchecks others in group)
         const new_checked = if (input._input_type == .checkbox) !old_checked else true;
         try input.setChecked(new_checked, frame);
+        if (input._input_type == .checkbox and old_indeterminate) {
+            input._indeterminate = false;
+            Frame.change.stateChanged(input.asElement(), .indeterminate, frame);
+        }
 
         return .{
             .input = input,
             .old_checked = old_checked,
+            .old_indeterminate = old_indeterminate,
             .previously_checked_radio = previously_checked_radio,
         };
     }
@@ -785,6 +778,10 @@ const ActivationState = struct {
             // Rollback: restore previous state
             input._checked = self.old_checked;
             input._checked_dirty = true;
+            if (input._input_type == .checkbox and input._indeterminate != self.old_indeterminate) {
+                input._indeterminate = self.old_indeterminate;
+                Frame.change.stateChanged(input.asElement(), .indeterminate, frame);
+            }
             if (self.previously_checked_radio) |prev_radio| {
                 prev_radio._checked = true;
                 prev_radio._checked_dirty = true;

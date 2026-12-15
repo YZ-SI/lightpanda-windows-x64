@@ -146,6 +146,8 @@ pub const EventType = std.meta.FieldEnum(Events);
 pub const FrameRemove = struct {
     // Root frame id of the Page being removed.
     frame_id: u32,
+    // The Page is closed, not replaced by a navigation.
+    closing: bool = false,
 };
 
 pub const FrameNavigate = struct {
@@ -524,6 +526,8 @@ pub fn dispatch(self: *Notification, comptime event: EventType, data: ArgType(ev
 
     var node = list.first;
     while (node) |n| {
+        // A listener can unregister itself.
+        node = n.next;
         const listener: *Listener = @fieldParentPtr("node", n);
         const func: EventFunc(event) = @ptrCast(@alignCast(listener.func));
         func(listener.receiver, data) catch |err| {
@@ -534,7 +538,6 @@ pub fn dispatch(self: *Notification, comptime event: EventType, data: ArgType(ev
                 .listener = listener.struct_name,
             });
         };
-        node = n.next;
     }
 }
 

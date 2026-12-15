@@ -158,6 +158,12 @@ pub fn is(self: *Node, comptime T: type) ?*T {
     return null;
 }
 
+/// An exclusive Text node, as used by normalize() and parser text coalescing.
+pub fn exclusiveText(self: *Node) ?*CData.Text {
+    const cd = self.is(CData) orelse return null;
+    return if (cd._type == .text) cd.subtype(CData.Text) else null;
+}
+
 /// Which "insert adjacent" flavor is asking. insertAdjacentHTML throws
 /// NoModificationAllowedError for a null or document parent, while
 /// insertAdjacentElement/Text return null for a null parent and otherwise
@@ -394,8 +400,10 @@ pub fn appendChild(self: *Node, child: *Node, frame: *Frame) !*Node {
     return child;
 }
 
-pub fn childNodes(self: *Node, frame: *Frame) !*collections.ChildNodes {
-    return collections.ChildNodes.init(self, frame);
+pub fn childNodes(self: *Node, frame: *Frame) !*collections.NodeList {
+    return frame._factory.create(collections.NodeList{
+        ._data = .{ .child_nodes = .init(self, frame) },
+    });
 }
 
 pub fn getTextContent(self: *Node, writer: *std.Io.Writer) error{WriteFailed}!void {
@@ -429,7 +437,7 @@ pub fn getTextContentAlloc(self: *Node, allocator: Allocator) error{WriteFailed}
 /// of all the Text node children of the node, in tree order.
 /// This differs from textContent which includes all descendant text.
 /// See: https://dom.spec.whatwg.org/#concept-child-text-content
-pub fn getChildTextContent(self: *Node, writer: *std.Io.Writer) error{WriteFailed}!void {
+pub fn getChildTextContent(self: *const Node, writer: *std.Io.Writer) error{WriteFailed}!void {
     var it = self.childrenIterator();
     while (it.next()) |child| {
         if (child.is(CData.Text)) |text| {
@@ -440,7 +448,7 @@ pub fn getChildTextContent(self: *Node, writer: *std.Io.Writer) error{WriteFaile
 
 // The byte length of what getChildTextContent writes; lets callers size a
 // buffer (or arena) before extracting.
-pub fn childTextContentLen(self: *Node) usize {
+pub fn childTextContentLen(self: *const Node) usize {
     var len: usize = 0;
     var it = self.childrenIterator();
     while (it.next()) |child| {
@@ -1067,7 +1075,7 @@ pub fn format(self: *Node, writer: *std.Io.Writer) !void {
 
 // Returns an iterator the can be used to iterate through the node's children
 // For internal use.
-pub fn childrenIterator(self: *Node) NodeIterator {
+pub fn childrenIterator(self: *const Node) NodeIterator {
     return .{ .node = self._first_child };
 }
 
@@ -1362,7 +1370,7 @@ fn _normalize(self: *Node, allocator: Allocator, buffer: *std.ArrayList(u8), fra
     while (child) |current_node| {
         var next_node = current_node.nextSibling();
 
-        const text_node = current_node.is(CData.Text) orelse {
+        const text_node = current_node.exclusiveText() orelse {
             child = next_node;
             continue;
         };
@@ -1374,11 +1382,11 @@ fn _normalize(self: *Node, allocator: Allocator, buffer: *std.ArrayList(u8), fra
         }
 
         if (next_node) |next| {
-            if (next.is(CData.Text)) |_| {
+            if (next.exclusiveText() != null) {
                 try buffer.appendSlice(allocator, text_node.ownData());
 
                 while (next_node) |node_to_merge| {
-                    const next_text_node = node_to_merge.is(CData.Text) orelse break;
+                    const next_text_node = node_to_merge.exclusiveText() orelse break;
                     try buffer.appendSlice(allocator, next_text_node.ownData());
 
                     const to_remove = node_to_merge;
@@ -1398,6 +1406,12 @@ pub const GetElementsByTagNameResult = union(enum) {
     tag: collections.NodeLive(.tag),
     tag_name: collections.NodeLive(.tag_name),
     all_elements: collections.NodeLive(.all_elements),
+
+    pub fn deinit(self: *const GetElementsByTagNameResult) void {
+        switch (self.*) {
+            inline else => |*list| list.deinit(),
+        }
+    }
 };
 // Not exposed in the WebAPI, but used by both Element and Document
 pub fn getElementsByTagName(self: *Node, tag_name: []const u8, frame: *Frame) !GetElementsByTagNameResult {
@@ -1423,9 +1437,12 @@ pub fn getElementsByTagName(self: *Node, tag_name: []const u8, frame: *Frame) !G
         };
     }
 
-    const arena = frame.page_arena;
-    const filter = try String.init(arena, tag_name, .{});
-    return .{ .tag_name = collections.NodeLive(.tag_name).init(self, filter, frame) };
+    const arena = try frame.getArena(.tiny, "getElementsByTagName");
+    errdefer arena.release();
+    return .{ .tag_name = collections.NodeLive(.tag_name).init(self, .{
+        .name = try String.init(arena.allocator(), tag_name, .{}),
+        .arena = arena,
+    }, frame) };
 }
 
 // Not exposed in the WebAPI, but used by both Element and Document
@@ -1440,27 +1457,33 @@ pub fn getElementsByTagNameNS(self: *Node, namespace: ?[]const u8, local_name: [
     else
         Element.Namespace.null;
 
+    const arena = try frame.getArena(.tiny, "getElementsByTagNameNS");
+    errdefer arena.release();
     return collections.NodeLive(.tag_name_ns).init(self, .{
         .namespace = ns,
-        .local_name = try String.init(frame.page_arena, local_name, .{}),
+        .local_name = try String.init(arena.allocator(), local_name, .{}),
+        .arena = arena,
     }, frame);
 }
 
 // Not exposed in the WebAPI, but used by both Element and Document
 pub fn getElementsByClassName(self: *Node, class_name: []const u8, frame: *Frame) !collections.NodeLive(.class_name) {
-    const arena = frame.page_arena;
+    const arena = try frame.getArena(.tiny, "getElementsByClassName");
+    errdefer arena.release();
+    const allocator = arena.allocator();
 
     // Parse space-separated class names
     var class_names: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeAny(u8, class_name, "\t\n\x0C\r ");
     while (it.next()) |name| {
-        try class_names.append(arena, try frame.dupeString(name));
+        try class_names.append(allocator, String.intern(name) orelse try allocator.dupe(u8, name));
     }
 
     const quirks = self.getDocument(frame).isQuirksMode();
     return collections.NodeLive(.class_name).init(self, .{
         .names = class_names.items,
         .case_insensitive = quirks,
+        .arena = arena,
     }, frame);
 }
 
@@ -1639,14 +1662,28 @@ pub fn setHTML(self: *Node, html: []const u8, opts: Frame.parse.FragmentParseOpt
         style.childrenChanged(frame);
     }
 
-    if (notify) {
-        var added: std.ArrayList(*Node) = .empty;
-        var child_it = self.childrenIterator();
-        while (child_it.next()) |child| {
-            try added.append(frame.local_arena, child);
+    // Collected before the ready work: it can run script (an iframe's load)
+    // that moves them.
+    const connected = self.isConnected();
+    var added: std.ArrayList(*Node) = .empty;
+    if (notify or connected) {
+        var it = self.childrenIterator();
+        while (it.next()) |child| {
+            try added.append(frame.call_arena, child);
         }
-        if (removed.items.len > 0 or added.items.len > 0) {
-            Frame.observers.notifyChildListChange(frame, self, added.items, removed.items, null, null);
+    }
+
+    // The record is queued at insertion, before any script runs, as when
+    // moving children.
+    if (notify and (removed.items.len > 0 or added.items.len > 0)) {
+        Frame.observers.notifyChildListChange(frame, self, added.items, removed.items, null, null);
+    }
+
+    // and the ready work: a <style>, <link> or <iframe> becoming connected
+    // through innerHTML applies or loads, like an appended one.
+    if (connected) {
+        for (added.items) |child| {
+            try frame.nodeIsReadySubtree(child);
         }
     }
 }
@@ -1754,7 +1791,7 @@ pub fn assignedSlot(self: *Node, frame: *const Frame) ?*Element.Html.Slot {
     if (!self._flags.assigned_slot) {
         return null;
     }
-    return frame.page._assigned_slots.get(self);
+    return frame.page_group._assigned_slots.get(self);
 }
 
 /// Inert applies to the whole subtree, so any inert flat-tree ancestor counts.

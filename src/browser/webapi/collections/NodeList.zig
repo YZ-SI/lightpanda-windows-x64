@@ -19,7 +19,7 @@
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 
 const Node = @import("../Node.zig");
@@ -34,24 +34,47 @@ const log = lp.log;
 const NodeList = @This();
 
 _data: union(enum) {
-    child_nodes: *ChildNodes,
+    child_nodes: ChildNodes,
     selector_list: *SelectorList,
     radio_node_list: *RadioNodeList,
-    name: NodeLive(.name),
+    name: *ByName,
 },
 _rc: lp.RC = .{},
 
-pub fn deinit(self: *NodeList, page: *Page) void {
+// Done this way to keep NodeList small, else every querySelectorAll() is
+// @sizeOf(NodeLive(.name))
+const ByName = struct {
+    arena: *lp.Arena, // holds ByName, the name value and the NodeList
+    live: NodeLive(.name),
+};
+
+pub fn initByName(root: *Node, name: []const u8, frame: *Frame) !*NodeList {
+    const arena = try frame.getArena(.tiny, "getElementsByName");
+    errdefer arena.release();
+    const allocator = arena.allocator();
+
+    const by_name = try allocator.create(ByName);
+    by_name.* = .{
+        .arena = arena,
+        .live = .init(root, try allocator.dupe(u8, name), frame),
+    };
+
+    const list = try allocator.create(NodeList);
+    list.* = .{ ._data = .{ .name = by_name } };
+    return list;
+}
+
+pub fn deinit(self: *NodeList, group: *PageGroup) void {
     switch (self._data) {
-        .child_nodes => |cn| cn.deinit(page),
-        .selector_list => |list| list.deinit(page),
-        .radio_node_list => |rnl| rnl._form_collection.releaseRef(page),
-        .name => {},
+        .child_nodes => group.factory.destroy(self),
+        .selector_list => |list| list.deinit(group),
+        .radio_node_list => |rnl| rnl._form_collection.releaseRef(group),
+        .name => |by_name| by_name.arena.release(),
     }
 }
 
-pub fn releaseRef(self: *NodeList, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *NodeList, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *NodeList) void {
@@ -60,10 +83,10 @@ pub fn acquireRef(self: *NodeList) void {
 
 pub fn length(self: *NodeList, frame: *Frame) u32 {
     return switch (self._data) {
-        .child_nodes => |impl| impl.length(frame),
+        .child_nodes => |*impl| impl.length(frame),
         .selector_list => |impl| @intCast(impl.getLength()),
         .radio_node_list => |impl| impl.getLength(),
-        .name => |*impl| impl.length(frame),
+        .name => |by_name| by_name.live.length(frame),
     };
 }
 
@@ -73,10 +96,10 @@ fn indexedGet(self: *NodeList, index: usize, frame: *Frame) !*Node {
 
 pub fn getAtIndex(self: *NodeList, index: usize, frame: *Frame) ?*Node {
     return switch (self._data) {
-        .child_nodes => |impl| impl.getAtIndex(index, frame),
+        .child_nodes => |*impl| impl.getAtIndex(index, frame),
         .selector_list => |impl| impl.getAtIndex(index),
         .radio_node_list => |impl| impl.getAtIndex(index),
-        .name => |*impl| if (impl.getAtIndex(index, frame)) |el| el.asNode() else null,
+        .name => |by_name| if (by_name.live.getAtIndex(index, frame)) |el| el.asNode() else null,
     };
 }
 
@@ -117,12 +140,12 @@ const Iterator = struct {
 
     const Entry = struct { u32, *Node };
 
-    pub fn deinit(self: *Iterator, page: *Page) void {
-        self.list.deinit(page);
+    pub fn deinit(self: *Iterator, group: *PageGroup) void {
+        self.list.deinit(group);
     }
 
-    pub fn releaseRef(self: *Iterator, page: *Page) void {
-        self.list.releaseRef(page);
+    pub fn releaseRef(self: *Iterator, group: *PageGroup) void {
+        self.list.releaseRef(group);
     }
 
     pub fn acquireRef(self: *Iterator) void {

@@ -19,7 +19,7 @@
 const std = @import("std");
 const lp = @import("lightpanda");
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 const EventTarget = @import("../EventTarget.zig");
 
@@ -34,6 +34,7 @@ _rc: lp.RC = .{},
 // touch's target across shadow boundaries the same way it retargets
 // Event.target (see TouchEvent.touchTargetPtr / EventManager's AdjustedTargets).
 _target: ?*EventTarget,
+_held_target: ?*EventTarget = null,
 _point: Point,
 _page_x: f64,
 _page_y: f64,
@@ -74,7 +75,7 @@ fn init(opts: Init, frame: *Frame) !*Touch {
             return frame.js.typeError("TouchInit member is not a finite number");
         }
     }
-    return frame._factory.create(Touch{
+    const touch = try frame._factory.create(Touch{
         ._target = opts.target,
         ._point = .{
             .x = opts.clientX,
@@ -90,6 +91,10 @@ fn init(opts: Init, frame: *Frame) !*Touch {
         ._screen_x = opts.screenX,
         ._screen_y = opts.screenY,
     });
+    if (opts.target.retain(frame.page_group)) {
+        touch._held_target = opts.target;
+    }
+    return touch;
 }
 
 /// A touch from input. This engine has no layout, so its page and screen
@@ -106,16 +111,19 @@ pub fn initTrusted(target: *EventTarget, point: Point, frame: *Frame) !*Touch {
     });
 }
 
-pub fn deinit(self: *Touch, page: *Page) void {
-    page.factory.destroy(self);
+pub fn deinit(self: *Touch, group: *PageGroup) void {
+    if (self._held_target) |target| {
+        target.releaseRetained(group);
+    }
+    group.factory.destroy(self);
 }
 
 pub fn acquireRef(self: *Touch) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *Touch, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Touch, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 fn getIdentifier(self: *const Touch) i32 {
@@ -132,22 +140,6 @@ fn getClientX(self: *const Touch) f64 {
 
 fn getClientY(self: *const Touch) f64 {
     return self._point.y;
-}
-
-fn getPageX(self: *const Touch) f64 {
-    return self._page_x;
-}
-
-fn getPageY(self: *const Touch) f64 {
-    return self._page_y;
-}
-
-fn getScreenX(self: *const Touch) f64 {
-    return self._screen_x;
-}
-
-fn getScreenY(self: *const Touch) f64 {
-    return self._screen_y;
 }
 
 fn getRadiusX(self: *const Touch) f64 {
@@ -179,10 +171,10 @@ pub const JsApi = struct {
     pub const target = bridge.accessor(Touch.getTarget, null, .{});
     pub const clientX = bridge.accessor(Touch.getClientX, null, .{});
     pub const clientY = bridge.accessor(Touch.getClientY, null, .{});
-    pub const pageX = bridge.accessor(Touch.getPageX, null, .{});
-    pub const pageY = bridge.accessor(Touch.getPageY, null, .{});
-    pub const screenX = bridge.accessor(Touch.getScreenX, null, .{});
-    pub const screenY = bridge.accessor(Touch.getScreenY, null, .{});
+    pub const pageX = bridge.fastAccessor("_page_x", null);
+    pub const pageY = bridge.fastAccessor("_page_y", null);
+    pub const screenX = bridge.fastAccessor("_screen_x", null);
+    pub const screenY = bridge.fastAccessor("_screen_y", null);
     pub const radiusX = bridge.accessor(Touch.getRadiusX, null, .{});
     pub const radiusY = bridge.accessor(Touch.getRadiusY, null, .{});
     pub const rotationAngle = bridge.accessor(Touch.getRotationAngle, null, .{});

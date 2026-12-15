@@ -6,7 +6,7 @@ Community port of the [Lightpanda headless browser](https://github.com/lightpand
 
 ## Quick start
 
-Download `lightpanda-1.0.5-windows.zip` from the [Windows x64 release](https://github.com/YZ-SI/lightpanda-windows-x64/releases/tag/1.0.5-windows). Compare its hash with `SHA256SUMS.txt`, extract the whole archive, and run these commands from the extracted folder. Keep the included Visual C++ runtime DLLs next to `lightpanda.exe`.
+Download `lightpanda-1.0.9-windows.zip` from the [Windows x64 release](https://github.com/YZ-SI/lightpanda-windows-x64/releases/tag/1.0.9-windows). Compare its hash with `SHA256SUMS.txt`, extract the whole archive, and run these commands from the extracted folder. Keep the included Visual C++ runtime DLLs next to `lightpanda.exe`.
 
 ```powershell
 .\lightpanda.exe version
@@ -20,28 +20,21 @@ Connect Puppeteer or Playwright over CDP at `http://127.0.0.1:9222`. Run `.\ligh
 
 | Item | Result |
 | --- | --- |
-| Community version | `1.0.5+windows` |
-| Official base | [Lightpanda 1.0.5](https://github.com/lightpanda-io/browser/releases/tag/1.0.5) |
+| Community version | `1.0.9+windows` |
+| Official base | [Lightpanda 1.0.9](https://github.com/lightpanda-io/browser/releases/tag/1.0.9) |
 | Tested platform | Windows 10 x64 |
 | Smoke tests | HTTPS, fetch hard deadline, CDP over TCP and a local socket, MCP stdio and HTTP, duplicate listeners, console shutdown |
 
-The [release tag](https://github.com/YZ-SI/lightpanda-windows-x64/tree/1.0.5-windows) points to the source used for the ZIP. Its upstream commit is `8f220d5b49d9ceb3065f6d2c1bb10356dbc12b7f`. The Release includes the source patch, build record and SHA-256 checksums. The [dependency record](win-port/upstream.json) identifies the V8 and toolchain versions.
+The [release tag](https://github.com/YZ-SI/lightpanda-windows-x64/tree/1.0.9-windows) points to the source used for the ZIP. Its upstream commit is `ef4003498e10b533ce9bb6a453d8890dfd97c8b1`. The Release includes the source patch, build record and SHA-256 checksums. The [dependency record](win-port/upstream.json) identifies the V8 and toolchain versions.
 
 The Windows port uses the host's certificate trust policy and follows Winsock's local socket rules. Clean Windows installation testing is pending.
 
 ## Upstream test coverage
 
-The upstream suite runs on the current port source on Windows 10 x64 and Linux x64. Both runs cover the same 2,445 named tests with zero failures. Both platforms skip seven WebDriver tests that require optional WPT extensions. Windows skips nine more cases for Linux crash signals, core dumps, and glibc allocator tuning.
-
-| Platform | Passed | Skipped |
-| --- | ---: | ---: |
-| Native Windows x64 | 2,429 | 16 |
-| Linux x64 | 2,438 | 7 |
-
-The current source fixes Windows WebDriver numeric parsing, socket backpressure, and the executable name in CLI help. Local fixtures also matched the official Linux 1.0.5 binary for WebDriver viewport changes, MCP file downloads, and HTML and Markdown output. The build instructions show how to run [the full native test suite](win-port/README.md#test-and-update).
+The default suite skips WebDriver cases that require optional WPT extensions. Windows also skips cases for Linux crash signals, POSIX core dumps, and glibc allocator tuning. See the release notes for test results and the build instructions for [the full native test suite](win-port/README.md#test-and-update).
 
 ## Attribution and license
 
 The port reuses Lightpanda and credits qidiai's native Windows contributions in the browser and Zig V8 binding repositories. [Browser PR #3753](https://github.com/lightpanda-io/browser/pull/3753) · [V8 binding PR #219](https://github.com/lightpanda-io/zig-v8-fork/pull/219)
 
-Lightpanda and the Windows port use [AGPL-3.0-only](LICENSE). See the [upstream README](https://github.com/lightpanda-io/browser/blob/1.0.5/README.md) for browser documentation.
+Lightpanda and the Windows port use [AGPL-3.0-only](LICENSE). See the [upstream README](https://github.com/lightpanda-io/browser/blob/1.0.9/README.md) for browser documentation.

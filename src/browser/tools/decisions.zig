@@ -36,7 +36,6 @@ const tools = @import("../tools.zig");
 const Tool = tools.Tool;
 const ToolError = tools.ToolError;
 const ToolResult = tools.ToolResult;
-const Failure = tools.Failure;
 const apiFailed = tools.apiFailed;
 const beginAction = tools.beginAction;
 const mapActionError = tools.mapActionError;
@@ -162,7 +161,7 @@ const StateOpts = struct {
 /// on (form fields, dialogs, the title of an iframe holding a CAPTCHA) and,
 /// without node ids, is about as long.
 fn buildState(arena: std.mem.Allocator, page: *Frame, node: *DOMNode, registry: *NodeRegistry, opts: StateOpts) !Content {
-    const tree = lp.SemanticTree.init(arena, node, registry, page, .{ .ids = opts.ids, .link_urls = opts.link_urls }) catch return error.InternalError;
+    const tree = lp.SemanticTree.init(arena, node, .{ .persisted = registry }, page, .{ .ids = opts.ids, .link_urls = opts.link_urls }) catch return error.InternalError;
     var aw: std.Io.Writer.Allocating = .init(arena);
     tree.textStringify(&aw.writer) catch return error.InternalError;
 
@@ -207,13 +206,14 @@ pub fn askPage(
     const loader_id = page._loader_id;
     const state = buildState(arena, page, ask.node, registry, ask.state) catch |err| return internalUnlessOom(err);
 
-    var detail: Failure = .{};
+    var failure: zenai.decisions.Pool.Failure = .{};
     // On a helper thread, pumping here until it answers: a blocking read on
     // this thread stops the page's timers and leaves its transfers
     // unserviced while curl's own timeout keeps counting against them.
+    // The first ask in a process also loads Lightpanda Cloud.
     const pool = &session.browser.app.decisions;
     const options: zenai.decisions.AskOptions = .{};
-    var response = session.runPumped(zenai.decisions.Pool.ask, .{ pool, arena, state, ask.questions, options, &detail }) catch |err| switch (err) {
+    var response = session.runPumped(zenai.decisions.Pool.ask, .{ pool, arena, state, ask.questions, options, &failure }) catch |err| switch (err) {
         error.MissingApiKey => return .{ .failed = .{
             .text = arena.print("{s}: no decision model key is set; set " ++ lp.App.decision_env_hint, .{@tagName(ask.tool)}) catch return ToolError.OutOfMemory,
             .is_error = true,
@@ -224,7 +224,14 @@ pub fn askPage(
             .is_error = true,
         } },
         error.OutOfMemory => return ToolError.OutOfMemory,
-        else => return .{ .failed = try apiFailed(arena, @tagName(ask.tool), err, detail) },
+        else => {
+            var buf: [256]u8 = undefined;
+            if (lp.Cloud.describeError(&buf, failure.headers)) |message| return .{ .failed = .{
+                .text = arena.print("{s} failed: {s}", .{ @tagName(ask.tool), message }) catch return ToolError.OutOfMemory,
+                .is_error = true,
+            } };
+            return .{ .failed = try apiFailed(arena, @tagName(ask.tool), err, failure.detail) };
+        },
     };
 
     if (session.isCancelled()) {
@@ -351,8 +358,11 @@ test "fresh environment: classify: a page that navigates while the model is aske
     var registry: NodeRegistry = .init(std.testing.allocator);
     defer registry.deinit();
 
-    var page = try testing.pageTest("late_redirect.html", .{});
+    // Only to load: `done` would wait out the 50ms redirect.
+    var page = try testing.pageTest("late_redirect.html", .{ .wait_until_done = false });
     defer page.close();
+    var runner = page.session.runner(.{});
+    try runner.waitForFrame(page.frame_id, 2000, .{ .until = .load });
 
     const aa = testing.arena_allocator;
     const mock = try testing.MockDecisions.startSlow(aa);

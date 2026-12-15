@@ -119,6 +119,7 @@ fn configureLoading(cmd: *CDP.Command) !void {
         externalStylesheets: ?bool = null,
         images: ?bool = null,
         beacon: ?bool = null,
+        media: ?bool = null,
     })) orelse return error.InvalidParams;
 
     const bc = cmd.browser_context orelse return error.NoBrowserContext;
@@ -127,6 +128,7 @@ fn configureLoading(cmd: *CDP.Command) !void {
     if (params.subFrame) |v| bc.session.load_resources.iframe = v;
     if (params.externalStylesheets) |v| bc.session.load_resources.stylesheet = v;
     if (params.beacon) |v| bc.session.load_resources.beacon = v;
+    if (params.media) |v| bc.session.load_resources.media = v;
     return cmd.sendResult(null, .{});
 }
 
@@ -148,7 +150,7 @@ fn getSemanticTree(cmd: anytype) !void {
     else
         root.document.asNode();
 
-    const st = SemanticTree.init(cmd.arena, dom_node, &target.node_registry, root, .{
+    const st = SemanticTree.init(cmd.arena, dom_node, .{ .persisted = &target.node_registry }, root, .{
         .prune = params.prune orelse true,
         .interactive_only = params.interactiveOnly orelse false,
         .max_depth = params.maxDepth orelse std.math.maxInt(u32) - 1,
@@ -186,37 +188,45 @@ fn dump(cmd: anytype) !void {
     }
 
     const target = try cmd.target();
-    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
+    const main_frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
     const root = blk: {
         if (params.backendNodeId) |id| {
             break :blk (target.node_registry.lookup_by_id.get(id) orelse return error.InvalidNodeId).dom;
         }
         if (params.selector) |selector| {
-            const el = Selector.querySelector(frame.document.asNode(), selector, frame) catch return error.InvalidParams;
+            const el = Selector.querySelector(main_frame.document.asNode(), selector, main_frame) catch return error.InvalidParams;
             break :blk (el orelse return error.InvalidParams).asNode();
         }
-        break :blk frame.document.asNode();
+        break :blk main_frame.document.asNode();
     };
+    // A node in an iframe renders with its own frame: its base URL, styles
+    // and layout.
+    const frame = root.ownerFrame(main_frame) orelse return error.InvalidNodeId;
+    defer frame.resetLocalArena();
 
     const state = try lp.RenderTree.resolve(cmd.arena, root, params.strip, frame);
 
     switch (params.format) {
         .html, .markdown => {
-            var aw: std.Io.Writer.Allocating = .init(cmd.arena);
-            defer aw.deinit();
-            if (params.format == .markdown) {
-                try markdown.dump(state, .{ .max_bytes = params.maxBytes }, &aw.writer, frame);
-            } else {
-                try lp.dump.render(state, .{ .max_bytes = params.maxBytes, .with_frames = params.withFrames }, &aw.writer, frame);
-            }
-            return cmd.sendResult(.{ .format = params.format, .content = aw.written() }, .{});
+            var failure: ?anyerror = null;
+            const content = lp.dump.JsonText{
+                .state = state,
+                .frame = frame,
+                .failure = &failure,
+                .max_bytes = params.maxBytes,
+                .with_frames = params.withFrames,
+                .markdown = params.format == .markdown,
+            };
+            cmd.sendResult(.{ .format = params.format, .content = content }, .{}) catch |err| {
+                return failure orelse err;
+            };
         },
         .png => {
             if (params.maxBytes != null) {
                 return error.InvalidParams;
             }
-            const opts: lp.screenshot.Opts = .fromViewport(cmd.cdp.browser.getViewport(), true);
+            const opts: lp.screenshot.Opts = .fromViewport(cmd.cdp.browser.getViewport(), true, .layout);
             const prepared = try lp.screenshot.preparePng(cmd.arena, state, opts, frame);
             return cmd.sendResult(.{ .format = params.format, .content = prepared }, .{});
         },
@@ -239,6 +249,7 @@ fn getMarkdown(cmd: anytype) !void {
 
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
+    defer frame.resetLocalArena();
 
     const dom_node = if (params.nodeId) |nodeId|
         (target.node_registry.lookup_by_id.get(nodeId) orelse return error.InvalidNodeId).dom
@@ -287,7 +298,7 @@ fn getNodeDetails(cmd: anytype) !void {
     const root = target.mainFrame() orelse return error.FrameNotLoaded;
 
     const node = (target.node_registry.lookup_by_id.get(params.backendNodeId) orelse return error.InvalidNodeId).dom;
-    const st = SemanticTree.init(cmd.arena, node, &target.node_registry, root, .{}) catch return error.InvalidNodeId;
+    const st = SemanticTree.init(cmd.arena, node, .{ .persisted = &target.node_registry }, root, .{}) catch return error.InvalidNodeId;
     const details = st.nodeDetails() catch return error.InternalError;
 
     return cmd.sendResult(.{
@@ -352,6 +363,8 @@ fn getPageStatus(cmd: anytype) !void {
 }
 
 fn detectForms(cmd: anytype) !void {
+    const Params = struct { includeValidation: bool = false };
+    const params = (try cmd.params(Params)) orelse Params{};
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
@@ -359,6 +372,7 @@ fn detectForms(cmd: anytype) !void {
         cmd.arena,
         frame.document.asNode(),
         frame,
+        params.includeValidation,
     );
 
     try lp.forms.registerNodes(forms_data, &target.node_registry);
@@ -696,6 +710,24 @@ test "cdp.lp: dump withFrames" {
     try testing.expect((try dumpReply(&ctx, 3)).get("error") != null);
 }
 
+// A node in a child frame renders with that frame: its links resolve against
+// the child's URL, not the root's.
+test "cdp.lp: dump a node in a child frame" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-T", .url = "cdp/interactive_iframe.html", .target_id = "FID-000000000T".* });
+    const target = try testing.firstTarget(bc);
+    const root = target.mainFrame() orelse unreachable;
+    const child = root.child_frames.items[0];
+    const body = (child.document.getBody() orelse unreachable).asNode();
+    const body_id = (try target.node_registry.register(body)).id;
+
+    try ctx.processMessage(.{ .id = 1, .method = "LP.dump", .params = .{ .format = "markdown", .backendNodeId = body_id } });
+    const content = try dumpContent(&ctx, 1, "markdown");
+    try testing.expect(std.mem.find(u8, content, "(http://127.0.0.1:9582/src/browser/tests/cdp/iframe/target.html)") != null);
+}
+
 // A backendNodeId can name a node in a child frame while the handler only
 // knows the root. Labels, datalists and styles must come from the node's own
 // document: the parent reuses every id and hides `.probe`.
@@ -821,6 +853,28 @@ test "cdp.lp: getContentSignal" {
     const result = (try ctx.getSentMessage(0)).?.object.get("result").?.object;
     try testing.expectEqual(false, result.get("available").?.bool);
     try testing.expect(result.get("contentSignals") != null);
+}
+
+test "cdp.lp: detectForms reports validationMessage only when asked" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    _ = try ctx.loadBrowserContext(.{ .url = "mcp_form_validation.html" });
+
+    try ctx.processMessage(.{ .id = 1, .method = "LP.detectForms" });
+    const plain = (try dumpReply(&ctx, 1)).get("result").?.object.get("forms").?.array.items;
+    try testing.expectEqual(1, plain.len);
+    for (plain[0].object.get("fields").?.array.items) |field| {
+        try testing.expect(field.object.get("validationMessage") == null);
+    }
+
+    try ctx.processMessage(.{ .id = 2, .method = "LP.detectForms", .params = .{ .includeValidation = true } });
+    const forms = (try dumpReply(&ctx, 2)).get("result").?.object.get("forms").?.array.items;
+    const fields = forms[0].object.get("fields").?.array.items;
+    try testing.expectEqual(6, fields.len);
+    try testing.expectEqual("Outside delivery area", fields[0].object.get("validationMessage").?.string);
+    try testing.expect(fields[3].object.get("validationMessage") == null);
+    try testing.expectEqual("Please fill out this field.", fields[5].object.get("validationMessage").?.string);
 }
 
 test "cdp.lp: getPageStatus" {
@@ -1291,6 +1345,33 @@ test "cdp.lp: configureLoading toggles beacon independently" {
     try testing.expectEqual(false, bc.session.load_resources.stylesheet);
     try testing.expectEqual(true, bc.session.load_resources.iframe);
     try testing.expectEqual(true, bc.session.load_resources.worker);
+}
+
+test "cdp.lp: configureLoading toggles media independently" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{});
+    _ = try bc.session.createPage();
+    try testing.expectEqual(false, bc.session.load_resources.media);
+
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "LP.configureLoading",
+        .params = .{ .media = true },
+    });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+    try testing.expectEqual(true, bc.session.load_resources.media);
+    try testing.expectEqual(false, bc.session.load_resources.beacon);
+    try testing.expectEqual(false, bc.session.load_resources.image);
+
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "LP.configureLoading",
+        .params = .{ .media = false },
+    });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try testing.expectEqual(false, bc.session.load_resources.media);
 }
 
 fn dumpReply(ctx: *testing.TestContext, id: i64) !std.json.ObjectMap {

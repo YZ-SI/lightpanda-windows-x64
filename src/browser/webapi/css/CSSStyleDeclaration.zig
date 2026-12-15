@@ -17,17 +17,23 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
-const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Frame = @import("../../Frame.zig");
 const color = @import("../../color.zig");
+const Frame = @import("../../Frame.zig");
+const layout = @import("../../layout.zig");
+const StyleManager = @import("../../StyleManager.zig");
+
+const image = @import("../../css/image.zig");
+const escape = @import("../../css/escape.zig");
+const lengths = @import("../../css/lengths.zig");
+const Cascade = @import("../../css/Cascade.zig");
 const CssParser = @import("../../css/Parser.zig");
 const Tokenizer = @import("../../css/Tokenizer.zig");
-const escape = @import("../../css/escape.zig");
 const properties = @import("../../css/properties.zig");
+const shorthands = @import("../../css/shorthands.zig");
+const position_area = @import("../../css/position_area.zig");
 const DeclarationBlock = @import("../../css/DeclarationBlock.zig");
-const StyleManager = @import("../../StyleManager.zig");
 
 const Element = @import("../Element.zig");
 const DOMMatrixReadOnly = @import("../DOMMatrixReadOnly.zig");
@@ -77,7 +83,7 @@ fn applyDeclarations(self: *CSSStyleDeclaration, declarations: CssParser.Declara
     while (it.next()) |declaration| {
         try self.applyParsedDeclaration(declaration, frame);
     }
-    try self.storage().trim(frame.page.recycling);
+    try self.storage().trim(frame.page_group.recycling);
 }
 
 pub fn length(self: *const CSSStyleDeclaration) u32 {
@@ -89,13 +95,15 @@ pub fn item(self: *const CSSStyleDeclaration, index: u32, frame: *const Frame) [
     if (index >= all.len) {
         return "";
     }
-    return all[index].name(&frame.page.css_custom_names);
+    return all[index].name(&frame.page_group.css_custom_names);
 }
 
 pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const u8, frame: *Frame) []const u8 {
     const normalized = normalizePropertyName(frame.local_arena, property_name);
     if (lookupId(normalized, frame)) |id| {
-        return self.getKnownPropertyValue(id, frame);
+        const value = self.getKnownPropertyValue(id, frame);
+        // A custom property's empty value is stored as whitespace
+        return if (properties.knownName(id) == null) std.mem.trim(u8, value, &std.ascii.whitespace) else value;
     }
     if (self._owner != .computed or isCustomProperty(normalized) == false) {
         return "";
@@ -107,7 +115,7 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
     const owner = element.ownerFrame(frame) orelse return "";
     const style_manager = &owner._style_manager;
     const id = style_manager.customPropertyId(element, normalized) orelse return "";
-    return style_manager.customPropertyValue(element, id) orelse "";
+    return std.mem.trim(u8, style_manager.customPropertyValue(element, id) orelse "", &std.ascii.whitespace);
 }
 
 pub fn getKnownPropertyValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Frame) []const u8 {
@@ -126,6 +134,18 @@ pub fn getKnownPropertyValue(self: *const CSSStyleDeclaration, id: properties.Id
 
     if (isColorProperty(id)) {
         return computedColor(value, frame);
+    }
+
+    if (id == .@"background-image") {
+        const element = self._owner.computed;
+        const owner = element.ownerFrame(frame) orelse frame;
+        return image.computed(frame.local_arena, value, owner.base());
+    }
+
+    if (id == .@"position-area") {
+        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+        position_area.writeComputed(value, &buf.writer) catch return value;
+        return buf.written();
     }
 
     return value;
@@ -193,7 +213,7 @@ fn writeLowercase(writer: *std.Io.Writer, text: []const u8) !void {
 }
 
 fn computedColor(value: []const u8, frame: *Frame) []const u8 {
-    const parsed = switch (color.parse(value)) {
+    const parsed = switch (color.parse(frame.local_arena, value) catch return value) {
         .value => |v| v,
         .invalid, .unsupported => return value,
     };
@@ -215,18 +235,17 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
         const style_manager = &owner._style_manager;
         switch (id) {
             .display => {
-                if (style_manager.hasDisplayNone(element)) {
-                    return "none";
-                }
-                if (style_manager.hasDisplayContents(element)) {
-                    return "contents";
-                }
+                const value = computedDisplay(style_manager, element, owner);
+                return if (style_manager.isBlockified(element)) blockified(value) else value;
             },
             .visibility => if (style_manager.hasVisibilityHiddenInherited(element)) {
                 return "hidden";
             },
             .@"pointer-events" => if (style_manager.hasPointerEventsNone(element)) {
                 return "none";
+            },
+            .@"content-visibility" => if (style_manager.hasContentVisibilityHidden(element)) {
+                return "hidden";
             },
             // Inherited: the nearest declaration up the tree wins.
             .@"text-transform" => return style_manager.textTransform(element).keyword(),
@@ -255,31 +274,85 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
 
     switch (id) {
         .content => return cascadedContent(style_manager, element, owner, frame),
-        // Resolved in pixels, as the synthetic text metrics measure it.
-        .@"font-size" => return frame.local_arena.print("{d}px", .{style_manager.computedFontSize(element)}) catch "16px",
+        .@"font-size" => {
+            var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+            lengths.writeNumber(&buf.writer, style_manager.cascadedFontSize(frame.local_arena, element)) catch return "16px";
+            buf.writer.writeAll("px") catch return "16px";
+            return buf.written();
+        },
         else => {},
     }
 
-    // Resolve inline `style=` declarations through the element's parsed
-    // inline style, so computed values match `el.style`. One an !important
-    // rule beats falls through to the values below.
-    if (style_manager.inlineStyleValue(element, id)) |value| {
-        if (CssWideKeyword.parse(value) == null) {
-            return value;
+    switch (id) {
+        .width, .height, .@"margin-top", .@"margin-right", .@"margin-bottom", .@"margin-left" => {
+            // What getComputedStyle reports in pixels for a laid out element,
+            // `auto` and percentages resolved. When the element isn't visible
+            // nothing is laid out, and it's the declaredOrInherited.
+            if (element.isVisible(frame)) {
+                const used = switch (id) {
+                    // Computed width/height must agree with the synthetic layout metrics.
+                    .width => element.computedAxis(frame, .width),
+                    .height => element.computedAxis(frame, .height),
+                    .@"margin-top" => layout.marginOn(element, .top, owner),
+                    .@"margin-right" => layout.marginOn(element, .right, owner),
+                    .@"margin-bottom" => layout.marginOn(element, .bottom, owner),
+                    .@"margin-left" => layout.marginOn(element, .left, owner),
+                    else => unreachable,
+                };
+                return frame.local_arena.print("{d}px", .{used}) catch "0px";
+            }
+        },
+        else => {},
+    }
+    const inherited = declaredOrInherited(frame.local_arena, style_manager, element, id, owner);
+    if (lengths.kind(id) != null) {
+        return computedLength(id, inherited, element, style_manager, owner, frame);
+    }
+    return inherited.value;
+}
+
+/// A length property's value in px
+fn computedLength(id: properties.Id, inherited: Inherited, element: *Element, style_manager: *StyleManager, owner: *Frame, frame: *Frame) []const u8 {
+    const arena = frame.local_arena;
+    if (lengths.lineStyle(id)) |style_id| {
+        if (lengths.isNoLine(declaredOrInherited(arena, style_manager, element, style_id, owner).value)) {
+            return "0px";
         }
     }
-
-    // Computed width/height must agree with the synthetic layout metrics.
-    // Returning "" makes measurement code see contradictory sizes — jQuery's
-    // "shrink text until it fits" loops then never terminate. jQuery's
-    // .width() reads this value, so it must also carry clientWidth's content
-    // fallback or append-until-wide marquee loops never terminate.
-    return switch (id) {
-        .width => resolvedDimension(element, .width, frame),
-        .height => resolvedDimension(element, .height, frame),
-        else => inlineCascadedValue(style_manager, element, id, owner),
+    // A line-height number is inherited as it is, then sized by each element
+    const is_number = id == .@"line-height" and if (std.fmt.parseFloat(f64, std.mem.trim(u8, inherited.value, &std.ascii.whitespace))) |_| true else |_| false;
+    const ctx: LengthContext = .{
+        .style_manager = style_manager,
+        .element = if (is_number) element else inherited.from,
+        .arena = arena,
+        .owner = owner,
     };
+    return lengths.computed(arena, id, inherited.value, Cascade.grammarMode(id, owner), ctx) catch inherited.value;
 }
+
+const LengthContext = struct {
+    owner: *Frame,
+    arena: Allocator,
+    element: *Element,
+    style_manager: *StyleManager,
+
+    pub fn em(self: LengthContext) f64 {
+        return self.style_manager.cascadedFontSize(self.arena, self.element);
+    }
+
+    pub fn rem(self: LengthContext) f64 {
+        const root = self.owner.document.getDocumentElement() orelse return StyleManager.DEFAULT_FONT_SIZE;
+        return self.style_manager.cascadedFontSize(self.arena, root);
+    }
+
+    pub fn vw(self: LengthContext) f64 {
+        return self.style_manager.viewportUnit(.width);
+    }
+
+    pub fn vh(self: LengthContext) f64 {
+        return self.style_manager.viewportUnit(.height);
+    }
+};
 
 const CssWideKeyword = enum {
     initial,
@@ -322,31 +395,36 @@ fn cascadedContent(style_manager: *StyleManager, element: *Element, owner: *Fram
     }
 }
 
-/// The computed value inline styles
-fn inlineCascadedValue(style_manager: *StyleManager, element: *Element, id: properties.Id, frame: *Frame) []const u8 {
+/// The value `element` declares, as written, or the one it inherits
+const Inherited = struct {
+    value: []const u8,
+    from: *Element, // The element whose value it is
+};
+
+fn declaredOrInherited(arena: Allocator, style_manager: *StyleManager, element: *Element, id: properties.Id, frame: *Frame) Inherited {
     const inherited = if (properties.propertyOf(id)) |p| p.inherited else false;
     var current = element;
     while (true) {
         // Nothing declared reads like `revert`: the UA default, or else what
         // the property does by default.
         const keyword: CssWideKeyword = blk: {
-            const value = style_manager.inlineStyleValue(current, id) orelse break :blk .revert;
-            break :blk CssWideKeyword.parse(value) orelse return value;
+            const value = style_manager.cascadedValue(arena, current, id) orelse break :blk .revert;
+            break :blk CssWideKeyword.parse(value) orelse return .{ .value = value, .from = current };
         };
         switch (keyword) {
-            .initial => return initialValue(id),
+            .initial => return .{ .value = initialValue(id), .from = current },
             .inherit => {},
-            .unset => if (inherited == false) return initialValue(id),
+            .unset => if (inherited == false) return .{ .value = initialValue(id), .from = current },
             .revert => {
                 if (uaDefaultValue(current, id)) |value| {
-                    return value;
+                    return .{ .value = value, .from = current };
                 }
                 if (inherited == false) {
-                    return initialValue(id);
+                    return .{ .value = initialValue(id), .from = current };
                 }
             },
         }
-        current = current.asNode().flatTreeParentElement(frame) orelse return initialValue(id);
+        current = current.asNode().flatTreeParentElement(frame) orelse return .{ .value = initialValue(id), .from = current };
     }
 }
 
@@ -422,10 +500,10 @@ fn boxSides(self: *const CSSStyleDeclaration, shorthand: properties.BoxShorthand
 
 /// The side values of a four-side shorthand, or null if any is invalid: an
 /// invalid declaration writes none of them.
-fn boxSideValues(shorthand: properties.BoxShorthand, value: []const u8) ?[4][]const u8 {
+fn boxSideValues(arena: Allocator, shorthand: properties.BoxShorthand, value: []const u8) !?[4][]const u8 {
     const values = CssParser.splitBoxSides(value) orelse return null;
     for (shorthand.sides, values) |side, side_value| {
-        if (isColorProperty(side) and color.parse(side_value) == .invalid) {
+        if (isColorProperty(side) and try color.parse(arena, side_value) == .invalid) {
             return null;
         }
     }
@@ -508,51 +586,13 @@ fn resolvedTransform(value: []const u8, frame: *Frame) []const u8 {
     const components: []const usize = if (is_2d) &.{ 0, 1, 4, 5, 12, 13 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
     writer.writeAll(if (is_2d) "matrix(" else "matrix3d(") catch return "none";
     for (components, 0..) |c, i| {
-        if (i > 0) writer.writeAll(", ") catch return "none";
-        writeCssNumber(writer, m[c]) catch return "none";
+        if (i > 0) {
+            writer.writeAll(", ") catch return "none";
+        }
+        lengths.writeNumber(writer, m[c]) catch return "none";
     }
     writer.writeByte(')') catch return "none";
     return buf.written();
-}
-
-// Six significant digits with trailing zeros dropped, as Chrome serializes
-// computed numbers (JS toPrecision(6), trimmed): 0.707107, 6.12323e-17.
-fn writeCssNumber(writer: *std.Io.Writer, value: f64) !void {
-    if (value == 0 or !std.math.isFinite(value)) {
-        return writer.writeAll("0");
-    }
-    const exponent: i32 = @intFromFloat(@floor(std.math.log10(@abs(value))));
-    var tmp: [64]u8 = undefined;
-    if (exponent < -6 or exponent >= 6) {
-        const str = try std.fmt.bufPrint(&tmp, "{e:.5}", .{value});
-        const e_index = std.mem.indexOfScalar(u8, str, 'e').?;
-        try writer.writeAll(trimFraction(str[0..e_index]));
-        try writer.writeByte('e');
-        const exp_str = str[e_index + 1 ..];
-        if (exp_str[0] != '-') try writer.writeByte('+');
-        return writer.writeAll(exp_str);
-    }
-    const decimals: usize = @intCast(5 - exponent);
-    const str = try std.fmt.bufPrint(&tmp, "{d:.[1]}", .{ value, decimals });
-    const trimmed = trimFraction(str);
-    // a value that rounds to zero at this precision has no sign
-    try writer.writeAll(if (std.mem.eql(u8, trimmed, "-0")) "0" else trimmed);
-}
-
-fn trimFraction(str: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, str, '.') == null) return str;
-    return std.mem.trimEnd(u8, std.mem.trimEnd(u8, str, "0"), ".");
-}
-
-fn resolvedDimension(element: *Element, dimension: enum { width, height }, frame: *Frame) []const u8 {
-    if (!element.isVisible(frame)) {
-        return "auto";
-    }
-    const value = switch (dimension) {
-        .width => element.boxAxis(frame, .width),
-        .height => element.boxAxis(frame, .height),
-    };
-    return frame.local_arena.print("{d}px", .{value}) catch "auto";
 }
 
 pub fn getPropertyPriority(self: *const CSSStyleDeclaration, property_name: []const u8, frame: *Frame) []const u8 {
@@ -596,7 +636,8 @@ pub fn setProperty(self: *CSSStyleDeclaration, property_name: []const u8, value:
     const normalized = normalizePropertyName(frame.local_arena, property_name);
     const id = (try writeId(normalized, value, frame)) orelse return;
     if (try self.setPropertyImpl(id, value, important, frame)) {
-        try self.syncStyleAttribute(id, frame);
+        // Such a shorthand can take out the longhands it overrides
+        try self.syncStyleAttribute(if (shorthands.isShorthand(id)) null else id, frame);
     }
 }
 
@@ -620,7 +661,7 @@ fn applyParsed(self: *CSSStyleDeclaration, id: properties.Id, value: []const u8,
             // Its sides aren't known, so an !important side keeps it out whole
             if (!important and self.boxSideImportant(shorthand)) return;
         } else {
-            const values = boxSideValues(shorthand, value) orelse return;
+            const values = try boxSideValues(frame.local_arena, shorthand, value) orelse return;
             _ = try self.removeDeclared(shorthand.name, frame);
             for (shorthand.sides, values) |side, side_value| {
                 try self.applyParsed(side, side_value, important, frame);
@@ -654,7 +695,7 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, id: properties.Id, value: []const
                 _ = try self.removeDeclared(side, frame);
             }
         } else {
-            const values = boxSideValues(shorthand, value) orelse return false;
+            const values = try boxSideValues(frame.local_arena, shorthand, value) orelse return false;
             var changed = (try self.removeDeclared(shorthand.name, frame)) != null;
             for (shorthand.sides, values) |side, side_value| {
                 changed = try self.setPropertyImpl(side, side_value, important, frame) or changed;
@@ -669,10 +710,28 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, id: properties.Id, value: []const
         return x or y;
     }
 
+    if (id == .display and color.usesSubstitution(value) == false and StyleManager.DisplayKeyword.isValid(value) == false) {
+        // An invalid value leaves the declaration as it was
+        return false;
+    }
+    if ((id == .container or id == .@"container-type" or id == .@"container-name") and color.usesSubstitution(value) == false and StyleManager.Container.Declared.accepts(id, value) == false) {
+        return false;
+    }
+
+    // A shorthand kept as written, rather than as its longhands
+    var overrode = false;
+    if (shorthands.isShorthand(id)) {
+        if (color.usesSubstitution(value) == false and shorthands.accepts(id, value) == false) {
+            // An invalid value leaves the declaration as it was
+            return false;
+        }
+        overrode = self.removeOverridden(id, important, frame);
+    }
+
     // Normalize the value for canonical serialization
     const normalized_value = blk: {
         if (isColorProperty(id)) {
-            switch (color.parse(value)) {
+            switch (try color.parse(frame.local_arena, value)) {
                 // An invalid value leaves the declaration as it was.
                 .invalid => return false,
                 .value => |parsed| {
@@ -683,15 +742,23 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, id: properties.Id, value: []const
                 .unsupported => {},
             }
         }
+        if (id == .@"position-area" and color.usesSubstitution(value) == false and CssWideKeyword.parse(std.mem.trim(u8, value, &std.ascii.whitespace)) == null) {
+            var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+            if (try position_area.writeSpecified(value, &buf.writer) == false) {
+                // An invalid value leaves the declaration as it was.
+                return false;
+            }
+            break :blk buf.written();
+        }
         break :blk try normalizePropertyValue(frame.local_arena, id, value);
     };
 
-    const allocator = frame.page.recycling;
+    const allocator = frame.page_group.recycling;
     if (self.findProperty(id)) |existing| {
         if (!std.mem.eql(u8, existing.value(), normalized_value)) {
             try existing.setValue(allocator, normalized_value);
         } else if (existing._important == important) {
-            return false;
+            return overrode;
         }
         existing._important = important;
         return true;
@@ -735,12 +802,30 @@ fn removePropertyImpl(self: *CSSStyleDeclaration, id: properties.Id, frame: *Fra
     return self.removeDeclared(id, frame);
 }
 
+/// Removes what `shorthand` sets, declared before it: it overwrites them, an
+/// !important one only when it's !important too.
+fn removeOverridden(self: *CSSStyleDeclaration, shorthand: properties.Id, important: bool, frame: *Frame) bool {
+    const block = self.storage();
+    var removed = false;
+    var i: usize = 0;
+    while (i < block.length()) {
+        const entry = &block.entries()[i];
+        if (shorthands.overrides(shorthand, entry._id) and (important or entry._important == false)) {
+            block.removeAt(frame.page_group.recycling, i);
+            removed = true;
+            continue;
+        }
+        i += 1;
+    }
+    return removed;
+}
+
 /// Removes the declaration of exactly `id`, without expanding a shorthand.
 fn removeDeclared(self: *CSSStyleDeclaration, id: properties.Id, frame: *Frame) !?[]const u8 {
     const index = self.storage().findIndex(id) orelse return null;
     // freed with the entry
     const old_value = try frame.call_arena.dupe(u8, self.storage().entries()[index].value());
-    self.storage().removeAt(frame.page.recycling, index);
+    self.storage().removeAt(frame.page_group.recycling, index);
     return old_value;
 }
 
@@ -790,7 +875,7 @@ pub fn styleAttributeChanged(self: *CSSStyleDeclaration, text: ?[]const u8, fram
 
 // Keeps the capacity: a new set of declarations usually follows.
 fn clearProperties(self: *CSSStyleDeclaration, frame: *Frame) void {
-    self.storage().clear(frame.page.recycling);
+    self.storage().clear(frame.page_group.recycling);
 }
 
 fn getFloat(self: *const CSSStyleDeclaration, frame: *Frame) []const u8 {
@@ -881,7 +966,7 @@ fn storage(self: *const CSSStyleDeclaration) *DeclarationBlock {
 /// A style rule's block as a sheet stores it.
 pub fn parseBlock(text: []const u8, frame: *Frame) !DeclarationBlock {
     var parsed: CSSStyleDeclaration = .{};
-    errdefer parsed._declarations.deinit(frame.page.recycling);
+    errdefer parsed._declarations.deinit(frame.page_group.recycling);
     try parsed.applyDeclarations(CssParser.parseStyleBlock(text), frame);
     return parsed._declarations;
 }
@@ -904,7 +989,7 @@ fn lookupId(name: []const u8, frame: *const Frame) ?properties.Id {
     if (isCustomProperty(name) == false) {
         return null;
     }
-    return frame.page.css_custom_names.lookup(name);
+    return frame.page_group.css_custom_names.lookup(name);
 }
 
 /// The id a write of `value` to `name` goes to, null when it can't apply.
@@ -927,7 +1012,7 @@ fn declarationId(name: []const u8, frame: *Frame) !?properties.Id {
         return null;
     }
     const page = frame.page;
-    return page.css_custom_names.intern(page.arena, name);
+    return page.group.css_custom_names.intern(page.arena, name);
 }
 
 fn normalizePropertyName(allocator: Allocator, name: []const u8) []const u8 {
@@ -1449,6 +1534,32 @@ fn initialValue(id: properties.Id) []const u8 {
     };
 }
 
+// The cascade's `display`, resolved: `display` doesn't inherit, so only an
+// explicit `inherit` reads the parent's.
+fn computedDisplay(style_manager: *StyleManager, element: *Element, frame: *Frame) []const u8 {
+    var current = element;
+    while (true) {
+        // Also the UA's hidden elements, and an ancestor's none an inherit
+        // reaches. A <noscript> or a closed <details>' content has no box
+        // whatever its display, but reports the author's (Chrome).
+        if (style_manager.hasDisplayNone(current)) {
+            if (style_manager.displayKeyword(current) == .ua or StyleManager.neverRendered(current) == false) {
+                return "none";
+            }
+        }
+        if (style_manager.hasDisplayContents(current)) {
+            return "contents";
+        }
+        switch (style_manager.displayKeyword(current)) {
+            .ua => return getDefaultDisplay(current),
+            .inherit => current = current.asNode().flatTreeParentElement(frame) orelse return initialValue(.display),
+            // Only the root gets here with contents: it computes to block there
+            .contents => return "block",
+            else => |keyword| return keyword.computed().?,
+        }
+    }
+}
+
 /// The UA stylesheet's value for `element`, when it isn't the initial value.
 fn uaDefaultValue(element: *const Element, id: properties.Id) ?[]const u8 {
     return switch (id) {
@@ -1458,37 +1569,66 @@ fn uaDefaultValue(element: *const Element, id: properties.Id) ?[]const u8 {
     };
 }
 
-fn getDefaultDisplay(element: *const Element) []const u8 {
-    switch (element._type) {
-        .html => {
-            return switch (element.subtype(Element.Html)._type) {
-                .anchor, .br, .span, .label, .time, .font, .mod, .quote, .source, .track => "inline",
-                .body, .div, .dl, .p, .heading, .form, .button, .canvas, .details, .dialog, .embed, .head, .html, .hr, .iframe, .img, .input, .li, .link, .meta, .ol, .option, .script, .select, .slot, .style, .template, .textarea, .title, .ul, .media, .area, .base, .datalist, .directory, .fieldset, .frame, .frameset, .legend, .map, .marquee, .meter, .object, .optgroup, .output, .param, .picture, .pre, .progress, .table, .table_caption, .table_cell, .table_col, .table_row, .table_section => "block",
-                .generic, .custom, .unknown, .data => blk: {
-                    const tag = element.getTagNameLower();
-                    if (isInlineTag(tag)) break :blk "inline";
-                    break :blk "block";
-                },
-            };
-        },
-        .svg => return "inline",
+fn blockified(value: []const u8) []const u8 {
+    const map = std.StaticStringMap([]const u8).initComptime(.{
+        .{ "inline", "block" },
+        .{ "inline-block", "block" },
+        .{ "inline-flex", "flex" },
+        .{ "inline-grid", "grid" },
+        .{ "inline-table", "table" },
+        .{ "-webkit-inline-box", "-webkit-box" },
+        .{ "ruby", "block" },
+        .{ "ruby-text", "block" },
+    });
+    if (map.get(value)) |block| {
+        return block;
     }
+    if (std.mem.startsWith(u8, value, "table-")) {
+        return "block";
+    }
+    if (std.mem.startsWith(u8, value, "inline ")) {
+        return value["inline ".len..];
+    }
+    return value;
 }
 
-fn isInlineTag(tag_name: []const u8) bool {
-    const inline_tags = [_][]const u8{
-        "abbr",  "b",    "bdi",    "bdo",  "cite", "code", "dfn",
-        "em",    "i",    "kbd",    "mark", "q",    "s",    "samp",
-        "small", "span", "strong", "sub",  "sup",  "time", "u",
-        "var",   "wbr",
-    };
-
-    for (inline_tags) |inline_tag| {
-        if (std.mem.eql(u8, tag_name, inline_tag)) {
-            return true;
+fn getDefaultDisplay(element: *const Element) []const u8 {
+    // getTag is namespace-blind: an svg <section> is still inline
+    if (element._type == .svg) {
+        return "inline";
+    }
+    if (element.getTag() == .unknown) {
+        const name = element.getTagNameLower();
+        if (std.mem.eql(u8, name, "xmp") or std.mem.eql(u8, name, "listing")) {
+            return "block";
         }
     }
-    return false;
+    return switch (element.getTag()) {
+        // zig fmt: off
+        .html, .body, .address, .article, .aside, .blockquote, .center, .details,
+        .dialog, .dd, .dir, .div, .dl, .dt, .fieldset, .figcaption, .figure,
+        .footer, .form, .frame, .frameset, .h1, .h2, .h3, .h4, .h5, .h6, .header,
+        .heading, .hgroup, .hr, .legend, .main, .menu, .nav, .ol, .optgroup,
+        .option, .p, .plaintext, .pre, .search, .section, .summary, .ul,
+        => "block",
+        // zig fmt: on
+        .li => "list-item",
+        .button, .input, .marquee, .meter, .progress, .select, .textarea => "inline-block",
+        .table => "table",
+        .caption => "table-caption",
+        .colgroup => "table-column-group",
+        .col => "table-column",
+        .thead => "table-header-group",
+        .tbody => "table-row-group",
+        .tfoot => "table-footer-group",
+        .tr => "table-row",
+        .td, .th => "table-cell",
+        .slot => "contents",
+        .ruby => "ruby",
+        .rt => "ruby-text",
+        // Phrasing content, replaced elements, svg, unknown and custom elements
+        else => "inline",
+    };
 }
 
 fn getDefaultColor(element: *const Element) ?[]const u8 {
@@ -1505,9 +1645,10 @@ fn getDefaultColor(element: *const Element) ?[]const u8 {
 }
 
 fn formatEntry(entry: *const Entry, writer: *std.Io.Writer, frame: *const Frame) !void {
-    try writer.writeAll(entry.name(&frame.page.css_custom_names));
+    try writer.writeAll(entry.name(&frame.page_group.css_custom_names));
     try writer.writeAll(": ");
-    try writer.writeAll(entry.value());
+    // nothing for a custom property's empty value, stored as whitespace
+    try writer.writeAll(std.mem.trim(u8, entry.value(), &std.ascii.whitespace));
     try formatDeclarationEnd(entry._important, writer);
 }
 
@@ -1557,32 +1698,16 @@ test "WebApi: CSSStyleDeclaration computed content" {
     try testing.htmlRunner("css/computed_content.html", .{});
 }
 
+test "WebApi: CSSStyleDeclaration computed display" {
+    try testing.htmlRunner("css/computed_display.html", .{});
+}
+
 test "WebApi: CSSStyleDeclaration computed inheritance" {
     try testing.htmlRunner("css/computed_inheritance.html", .{});
 }
 
-test "writeCssNumber: six significant digits" {
-    const cases = [_]struct { f64, []const u8 }{
-        .{ 0, "0" },
-        .{ -0.0, "0" },
-        .{ 1, "1" },
-        .{ 10, "10" },
-        .{ -2.5, "-2.5" },
-        .{ 0.7071067811865476, "0.707107" },
-        .{ -0.7071067811865476, "-0.707107" },
-        .{ 6.123233995736766e-17, "6.12323e-17" },
-        .{ 123456.7, "123457" },
-        .{ 1234567, "1.23457e+6" },
-        .{ 0.0001, "0.0001" },
-        .{ 0.000001, "0.000001" },
-        .{ -1e-7, "-1e-7" },
-    };
-    for (cases) |c| {
-        var buf: [64]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&buf);
-        try writeCssNumber(&writer, c[0]);
-        try testing.expectEqual(c[1], writer.buffered());
-    }
+test "WebApi: CSSStyleDeclaration content-visibility" {
+    try testing.htmlRunner("css/content_visibility.html", .{});
 }
 
 test "CSS property value storage is reused" {
@@ -1626,10 +1751,10 @@ test "CSS declarations: order, names and value storage" {
     try testing.expectEqual(style._declarations._entries[1]._id, other._declarations._entries[0]._id);
 
     // Reading one the page never declared doesn't number it.
-    const custom_count = frame.page.css_custom_names._names.count();
+    const custom_count = frame.page_group.css_custom_names._names.count();
     try testing.expectEqual("", style.getPropertyValue("--never-declared", frame));
     try testing.expectEqual("", try style.removeProperty("--never-declared", frame));
-    try testing.expectEqual(custom_count, frame.page.css_custom_names._names.count());
+    try testing.expectEqual(custom_count, frame.page_group.css_custom_names._names.count());
 
     // A common value is static, any other ours to free.
     try testing.expectEqual(false, style.findProperty(.display).?._value_owned);

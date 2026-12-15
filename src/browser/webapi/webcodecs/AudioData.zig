@@ -23,6 +23,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const common = @import("common.zig");
 
 const Execution = js.Execution;
@@ -104,7 +105,7 @@ fn init(init_: Init, exec: *const Execution) !*AudioData {
         .number_of_channels = channels,
         .timestamp = timestamp,
     }, data[0..@intCast(total_size)], exec.page);
-    errdefer self.deinit(exec.page);
+    errdefer self.deinit(exec.page.group);
 
     try transfer.detach();
     return self;
@@ -140,7 +141,7 @@ fn create(attributes: Attributes, data: []const u8, page: *Page) !*AudioData {
     return self;
 }
 
-pub fn deinit(self: *AudioData, _: *Page) void {
+pub fn deinit(self: *AudioData, _: *PageGroup) void {
     if (self._data_arena) |data_arena| {
         data_arena.release();
     }
@@ -151,8 +152,8 @@ pub fn acquireRef(self: *AudioData) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *AudioData, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *AudioData, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn isClosed(self: *const AudioData) bool {
@@ -162,22 +163,6 @@ pub fn isClosed(self: *const AudioData) bool {
 fn getFormat(self: *const AudioData) ?[]const u8 {
     const format = self._format orelse return null;
     return @tagName(format);
-}
-
-fn getSampleRate(self: *const AudioData) f32 {
-    return self._sample_rate;
-}
-
-fn getNumberOfFrames(self: *const AudioData) u32 {
-    return self._number_of_frames;
-}
-
-fn getNumberOfChannels(self: *const AudioData) u32 {
-    return self._number_of_channels;
-}
-
-fn getTimestamp(self: *const AudioData) i64 {
-    return self._timestamp;
 }
 
 fn getDuration(self: *const AudioData) u64 {
@@ -446,11 +431,11 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(AudioData.init, .{});
     pub const format = bridge.accessor(AudioData.getFormat, null, .{});
-    pub const sampleRate = bridge.accessor(AudioData.getSampleRate, null, .{});
-    pub const numberOfFrames = bridge.accessor(AudioData.getNumberOfFrames, null, .{});
-    pub const numberOfChannels = bridge.accessor(AudioData.getNumberOfChannels, null, .{});
+    pub const sampleRate = bridge.fastAccessor("_sample_rate", null);
+    pub const numberOfFrames = bridge.fastAccessor("_number_of_frames", null);
+    pub const numberOfChannels = bridge.fastAccessor("_number_of_channels", null);
     pub const duration = bridge.accessor(AudioData.getDuration, null, .{});
-    pub const timestamp = bridge.accessor(AudioData.getTimestamp, null, .{});
+    pub const timestamp = bridge.fastAccessor("_timestamp", null);
     pub const allocationSize = bridge.function(AudioData.allocationSize, .{});
     pub const copyTo = bridge.function(AudioData.copyTo, .{});
     pub const clone = bridge.function(AudioData.clone, .{});

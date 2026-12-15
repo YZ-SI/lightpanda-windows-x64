@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const EventManager = @import("../EventManager.zig");
 
 const Node = @import("Node.zig");
@@ -45,6 +46,13 @@ _target: ?*EventTarget = null,
 _current_target: ?*EventTarget = null,
 _dispatch_target: ?*EventTarget = null, // Original target for composedPath()
 _dispatch_related_target: ?*EventTarget = null,
+// The dispatch target, when it is reference-counted (e.g. a WebSocket): the
+// event keeps it alive, since `target` can be read after the target's own JS
+// wrapper is collected (e.g. an error event a promise was rejected with).
+_held_target: ?*EventTarget = null,
+/// Ditto for `MouseEvent` or `FocusEvent`; kept alive the same way. Apart from
+/// the subtype's own pointer, which dispatch retargets and can reset.
+_held_related_target: ?*EventTarget = null,
 _prevent_default: bool = false,
 _stop_propagation: bool = false,
 _stop_immediate_propagation: bool = false,
@@ -174,16 +182,41 @@ fn initEvent(
     self._prevent_default = false;
 }
 
+pub fn holdTarget(self: *Event, target: *EventTarget, group: *PageGroup) void {
+    hold(&self._held_target, target, group);
+}
+
+pub fn holdRelatedTarget(self: *Event, related: ?*EventTarget, group: *PageGroup) void {
+    hold(&self._held_related_target, related, group);
+}
+
+fn hold(held: *?*EventTarget, target: ?*EventTarget, group: *PageGroup) void {
+    if (held.* == target) {
+        return;
+    }
+    const retained = if (target) |t| t.retain(group) else false;
+    if (held.*) |previous| {
+        previous.releaseRetained(group);
+    }
+    held.* = if (retained) target else null;
+}
+
 pub fn acquireRef(self: *Event) void {
     self._rc.acquire();
 }
 
-pub fn deinit(self: *Event, page: *Page) void {
-    deinitSubtypes(self, page);
+pub fn deinit(self: *Event, group: *PageGroup) void {
+    if (self._held_target) |target| {
+        target.releaseRetained(group);
+    }
+    if (self._held_related_target) |related| {
+        related.releaseRetained(group);
+    }
+    deinitSubtypes(self, group);
     self._arena.release();
 }
 
-fn deinitSubtypes(value: anytype, page: *Page) void {
+fn deinitSubtypes(value: anytype, group: *PageGroup) void {
     const T = @typeInfo(@TypeOf(value)).pointer.child;
     if (T != Event and (@hasDecl(T, "acquireRef") or @hasDecl(T, "releaseRef"))) {
         @compileError(@typeName(T) ++ " must not define acquireRef/releaseRef: the RC is Event's; put cleanup in deinit");
@@ -192,18 +225,18 @@ fn deinitSubtypes(value: anytype, page: *Page) void {
         switch (value._type) {
             inline else => |child| {
                 if (@typeInfo(@TypeOf(child)) == .pointer) {
-                    deinitSubtypes(child, page);
+                    deinitSubtypes(child, group);
                 }
             },
         }
     }
     if (T != Event and @hasDecl(T, "deinit")) {
-        value.deinit(page);
+        value.deinit(group);
     }
 }
 
-pub fn releaseRef(self: *Event, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Event, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn as(self: *Event, comptime T: type) *T {
@@ -289,18 +322,6 @@ pub fn getType(self: *const Event) []const u8 {
     return self._type_string.str();
 }
 
-fn getBubbles(self: *const Event) bool {
-    return self._bubbles;
-}
-
-fn getCancelable(self: *const Event) bool {
-    return self._cancelable;
-}
-
-fn getComposed(self: *const Event) bool {
-    return self._composed;
-}
-
 pub fn getTarget(self: *const Event) ?*EventTarget {
     return self._target;
 }
@@ -339,10 +360,6 @@ pub fn setReturnValue(self: *Event, v: bool) void {
             self._prevent_default = true;
         }
     }
-}
-
-fn getCancelBubble(self: *const Event) bool {
-    return self._stop_propagation;
 }
 
 fn setCancelBubble(self: *Event) void {
@@ -515,14 +532,14 @@ pub const JsApi = struct {
         }
     }.wrap, .{});
     pub const @"type" = bridge.accessor(Event.getType, null, .{});
-    pub const bubbles = bridge.accessor(Event.getBubbles, null, .{});
-    pub const cancelable = bridge.accessor(Event.getCancelable, null, .{});
-    pub const composed = bridge.accessor(Event.getComposed, null, .{});
+    pub const bubbles = bridge.fastAccessor("_bubbles", null);
+    pub const cancelable = bridge.fastAccessor("_cancelable", null);
+    pub const composed = bridge.fastAccessor("_composed", null);
     pub const target = bridge.accessor(Event.getTarget, null, .{});
     pub const srcElement = bridge.accessor(Event.getTarget, null, .{});
     pub const currentTarget = bridge.accessor(Event.getCurrentTarget, null, .{});
     pub const eventPhase = bridge.accessor(Event.getEventPhase, null, .{});
-    pub const defaultPrevented = bridge.accessor(Event.getDefaultPrevented, null, .{});
+    pub const defaultPrevented = bridge.fastAccessor("_prevent_default", null);
     pub const timeStamp = bridge.accessor(Event.getTimeStamp, null, .{});
     pub const isTrusted = bridge.accessor(Event.getIsTrusted, null, .{ .unforgeable = true, .deletable = false });
     pub const preventDefault = bridge.function(Event.preventDefault, .{});
@@ -533,7 +550,7 @@ pub const JsApi = struct {
     // deprecated
     pub const returnValue = bridge.accessor(Event.getReturnValue, Event.setReturnValue, .{});
     // deprecated
-    pub const cancelBubble = bridge.accessor(Event.getCancelBubble, Event.setCancelBubble, .{});
+    pub const cancelBubble = bridge.fastAccessor("_stop_propagation", Event.setCancelBubble);
 
     // Event phase constants
     pub const NONE = bridge.property(@backingInt(EventPhase.none), .{ .template = true });
@@ -557,7 +574,7 @@ test "WebApi: Event subtype cleanup runs when dispatch drops the last ref" {
     // onerror gets the ErrorEvent's fields, not the event, so no JS wrapper
     // ever holds the event: the Zig side drops the last reference.
     _ = try ls.local.exec("window.onerror = () => true;", null);
-    const before = frame.page.globals.list.items.len;
+    const before = frame.page_group.globals.list.items.len;
     _ = try ls.local.exec("for (let i = 0; i < 10; i++) reportError(new Error('x'));", null);
-    try testing.expectEqual(before, frame.page.globals.list.items.len);
+    try testing.expectEqual(before, frame.page_group.globals.list.items.len);
 }

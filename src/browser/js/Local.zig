@@ -21,7 +21,7 @@ const lp = @import("lightpanda");
 
 const string = @import("../../string.zig");
 
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 
 const js = @import("js.zig");
 const bridge = @import("bridge.zig");
@@ -182,14 +182,8 @@ pub fn compileFunction(
 }
 
 pub fn compileAndRun(self: *const Local, src: []const u8, name: ?[]const u8) !js.Value {
-    const script = try self.compile(src, name);
-    return script.run();
-}
-
-// Compile `src` into a context-bound Script
-pub fn compile(self: *const Local, src: []const u8, name: ?[]const u8) !js.Script {
-    const result = try self.compileWithCache(src, name, .{}, null);
-    return result.script;
+    const result = try self.compile(src, name, .{});
+    return result.script.run();
 }
 
 // Where a script's source starts in the resource `name`, e.g. an inline script
@@ -209,9 +203,22 @@ const CompileResult = struct {
     cache_rejected: bool,
 };
 
-// Like compile, but takes an optional cached_data which is a previously
-// compiled and serialized script (see Script.Unbound.createCodeCache)
-pub fn compileWithCache(self: *const Local, src: []const u8, name: ?[]const u8, position: SourcePosition, cached_data: ?[]const u8) !CompileResult {
+// Options for compile. `cached_data` is a previously compiled and
+// serialized script (see Script.Unbound.createCodeCache). `muted` marks the
+// script's origin as opaque (HTML's "muted errors" flag,
+// https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors): V8
+// tags every function compiled from it, including closures that escape to
+// run later (timers, event listeners), so an exception thrown from any of
+// them reports through Message.IsOpaque() rather than just at this call site.
+pub const CompileOptions = struct {
+    position: SourcePosition = .{},
+    cached_data: ?[]const u8 = null,
+    muted: bool = false,
+};
+
+// Compile `src` into a context-bound Script, optionally from cached_data
+// and/or with a muted origin — see CompileOptions.
+pub fn compile(self: *const Local, src: []const u8, name: ?[]const u8, options: CompileOptions) !CompileResult {
     const script_name = try self.isolate.initStringHandle(name orelse "anonymous");
     const script_source = try self.isolate.initStringHandle(src);
 
@@ -220,12 +227,12 @@ pub fn compileWithCache(self: *const Local, src: []const u8, name: ?[]const u8, 
     v8.v8__ScriptOrigin__CONSTRUCT2(
         &origin,
         script_name,
-        std.math.lossyCast(c_int, position.line),
-        std.math.lossyCast(c_int, position.column),
+        std.math.lossyCast(c_int, options.position.line),
+        std.math.lossyCast(c_int, options.position.column),
         false, // resource_is_shared_cross_origin
         -1, // script_id
         null, // source_map_url
-        false, // resource_is_opaque
+        options.muted, // resource_is_opaque
         false, // is_wasm
         false, // is_module
         null, // host_defined_options
@@ -233,7 +240,7 @@ pub fn compileWithCache(self: *const Local, src: []const u8, name: ?[]const u8, 
 
     // The Source takes ownership of the CachedData pointer (it holds it in a
     // unique_ptr), so we must not delete it ourselves — Source__DESTRUCT does.
-    const cached: ?*v8.ScriptCompilerCachedData = if (cached_data) |bytes|
+    const cached: ?*v8.ScriptCompilerCachedData = if (options.cached_data) |bytes|
         v8.v8__ScriptCompiler__CachedData__NEW(bytes.ptr, @intCast(bytes.len))
     else
         null;
@@ -243,13 +250,13 @@ pub fn compileWithCache(self: *const Local, src: []const u8, name: ?[]const u8, 
     v8.v8__ScriptCompiler__Source__CONSTRUCT2(script_source, &origin, cached, &script_comp_source);
     defer v8.v8__ScriptCompiler__Source__DESTRUCT(&script_comp_source);
 
-    const options: v8.CompileOptions = if (cached != null) v8.kConsumeCodeCache else v8.kNoCompileOptions;
+    const compile_options: v8.CompileOptions = if (cached != null) v8.kConsumeCodeCache else v8.kNoCompileOptions;
 
     // Compile the script
     const v8_script = v8.v8__ScriptCompiler__Compile(
         self.handle,
         &script_comp_source,
-        options,
+        compile_options,
         v8.kNoCacheNoReason,
     ) orelse return error.CompilationError;
 
@@ -278,6 +285,9 @@ pub fn mapZigInstanceToJs(self: *const Local, js_obj_handle: ?*const v8.Object, 
     const T = @TypeOf(value);
     switch (@typeInfo(T)) {
         .@"struct" => {
+            if (@hasDecl(T, "NoIdentityOf")) {
+                return .{ .local = self, .handle = try self.wrapNoIdentity(js_obj_handle, T.NoIdentityOf, value.ptr) };
+            }
             // Struct, has to be placed on the heap. It lives as long as its identity map
             // entry and strong v8.Global, which can outlive this context (e.g. an iframe
             // or popup re-navigated in place).
@@ -367,6 +377,9 @@ pub fn zigValueToJs(self: *const Local, value: anytype, comptime opts: CallOpts)
             else => {},
         },
         .@"struct" => |s| {
+            if (@hasDecl(T, "NoIdentityOf")) {
+                return .{ .local = self, .handle = @ptrCast(try self.wrapNoIdentity(null, T.NoIdentityOf, value.ptr)) };
+            }
             if (@hasDecl(T, "JsApi")) {
                 if (bridge.JsApiLookup.has(T.JsApi)) {
                     const js_obj = try self.mapZigInstanceToJs(null, value);
@@ -567,7 +580,7 @@ pub fn jsValueToZig(self: *const Local, comptime T: type, js_val: js.Value) !T {
                 }
                 if (@hasDecl(ptr.child, "JsApi")) {
                     std.debug.assert(bridge.JsApiLookup.has(ptr.child.JsApi));
-                    return TaggedOpaque.fromJS(*ptr.child, @ptrCast(js_val.handle));
+                    return TaggedOpaque.fromJS(*ptr.child, self.isolate.handle, @ptrCast(js_val.handle));
                 }
             },
             .slice => {
@@ -1073,7 +1086,7 @@ fn probeJsValueToZig(self: *const Local, comptime T: type, js_val: js.Value) !Pr
                     // of having a version of TaggedOpaque which
                     // returns a boolean or an optional, we rely on the
                     // main implementation and just handle the error.
-                    const attempt = TaggedOpaque.fromJS(*ptr.child, @ptrCast(js_val.handle));
+                    const attempt = TaggedOpaque.fromJS(*ptr.child, self.isolate.handle, @ptrCast(js_val.handle));
                     if (attempt) |value| {
                         return .{ .value = value };
                     } else |_| {
@@ -1300,7 +1313,7 @@ const Resolved = struct {
         ptr_id: usize,
         acquire_ref: *const fn (ptr_id: usize) void,
         release_ref: *const fn (handle: ?*const v8.WeakCallbackInfo) callconv(.c) void,
-        release_ref_from_zig: *const fn (ptr_id: usize, page: *Page) void,
+        release_ref_from_zig: *const fn (ptr_id: usize, group: *PageGroup) void,
     };
 };
 // Walks value's _type chain down to the most specific type (see Resolved) and
@@ -1386,7 +1399,40 @@ fn wrapLeaf(self: *const Local, js_obj_handle: ?*const v8.Object, comptime T: ty
     }
     const resolved = resolveT(T, value);
     const store_tagged = comptime !@hasDecl(T.JsApi.Meta, "empty_with_no_proto");
-    return self.wrapNew(js_obj_handle, &resolved, slot, store_tagged);
+    const handle = try self.wrapNew(js_obj_handle, &resolved, slot, store_tagged);
+    if (comptime bridge.isCrossOrigin(T.JsApi)) {
+        var out: v8.MaybeBool = undefined;
+        v8.v8__Object__SetPrototype(handle, self.handle, @ptrCast(self.isolate.initNull()), &out);
+    }
+    return handle;
+}
+
+// `js_obj_handle` is the constructor's `this`, null otherwise.
+fn wrapNoIdentity(self: *const Local, js_obj_handle: ?*const v8.Object, comptime T: type, value: @FieldType(js.NoIdentity(T), "ptr")) !*const v8.Object {
+    if (comptime @hasDecl(T.JsApi.Meta, "empty_with_no_proto")) {
+        // Nothing to link to: just an instance of the class.
+        if (js_obj_handle) |handle| {
+            return handle;
+        }
+        const template = v8.v8__FunctionTemplate__InstanceTemplate(self.ctx.templates[T.JsApi.Meta.class_id]).?;
+        return v8.v8__ObjectTemplate__NewInstance(template, self.handle).?;
+    }
+    comptime {
+        if (@hasField(T, "_type") or findFinalizerType(T) != null) {
+            @compileError(@typeName(T) ++ ": js.NoIdentity needs a most specific type without a finalizer");
+        }
+    }
+    if (comptime lp.IS_DEBUG) {
+        assertChainContiguity(T, value);
+        const identity = self.ctx.identity;
+        const key = js.Identity.keyOf(value);
+        std.debug.assert(identity.identity_map.contains(key) == false);
+        const gop = try identity.no_identity.getOrPut(identity.allocator, key);
+        std.debug.assert(gop.found_existing == false or @hasDecl(T.JsApi.Meta, "shared_instance"));
+    }
+    const resolved = resolveT(T, value);
+    const store_tagged = comptime !@hasDecl(T.JsApi.Meta, "empty_with_no_proto");
+    return self.wrapNew(js_obj_handle, &resolved, null, store_tagged);
 }
 
 const IdentityLookup = union(enum) {
@@ -1400,6 +1446,10 @@ fn lookupIdentity(self: *const Local, value: anytype) !IdentityLookup {
     const gop = try self.ctx.addIdentity(js.Identity.keyOf(value));
     if (gop.found_existing) {
         return .{ .found = @ptrCast(v8.v8__Global__Get(gop.value_ptr, self.isolate.handle)) };
+    }
+    if (comptime lp.IS_DEBUG) {
+        // It already went to JS as a js.NoIdentity, this would be a second object.
+        std.debug.assert(self.ctx.identity.no_identity.contains(js.Identity.keyOf(value)) == false);
     }
     return .{ .empty = gop.value_ptr };
 }
@@ -1439,7 +1489,8 @@ fn embedsProto(comptime S: type, comptime T: type) bool {
 
 // The first time an instance goes to JS. Kept out of line: wrapLeaf is
 // instantiated once per concrete type.
-noinline fn wrapNew(self: *const Local, js_obj_handle: ?*const v8.Object, resolved: *const Resolved, global: *v8.Global, store_tagged: bool) !*const v8.Object {
+// `identity_slot` is null for a js.NoIdentity, which has no identity slot.
+noinline fn wrapNew(self: *const Local, js_obj_handle: ?*const v8.Object, resolved: *const Resolved, identity_slot: ?*v8.Global, store_tagged: bool) !*const v8.Object {
     const ctx = self.ctx;
     const identity_key = resolved.tagged.base;
     const isolate = self.isolate;
@@ -1472,29 +1523,30 @@ noinline fn wrapNew(self: *const Local, js_obj_handle: ?*const v8.Object, resolv
         // the type is empty and can create an empty instance.
     }
 
+    const global = identity_slot orelse return js_obj.handle;
+
     // dont' use js_obj.persist(), because we don't want to track this in
     // context.global_objects, we want to track it in context.identity_map.
     v8.v8__Global__New(isolate.handle, js_obj.handle, global);
     if (resolved.finalizer) |finalizer| {
         const finalizer_ptr_id = finalizer.ptr_id;
 
-        const page = ctx.page;
-        const session = page.session;
-        const finalizer_gop = try page.finalizer_callbacks.getOrPut(page.arena, finalizer_ptr_id);
+        const group = ctx.page.group;
+        const finalizer_gop = try group.finalizer_callbacks.getOrPut(group.arena, finalizer_ptr_id);
         if (finalizer_gop.found_existing == false) {
             // This is the first context (and very likely only one) to
             // see this Zig instance. We need to create the FinalizerCallback
-            // so that we can cleanup on Page teardown if v8 doesn't finalize.
-            errdefer _ = page.finalizer_callbacks.remove(finalizer_ptr_id);
+            // so that we can cleanup on PageGroup teardown if v8 doesn't finalize.
+            errdefer _ = group.finalizer_callbacks.remove(finalizer_ptr_id);
             finalizer.acquire_ref(finalizer_ptr_id);
             finalizer_gop.value_ptr.* = createFinalizerCallback(identity_key, finalizer_ptr_id, finalizer.release_ref_from_zig);
         }
         const fc = finalizer_gop.value_ptr;
-        const browser = session.browser;
+        const browser = group.session.browser;
         const identity_finalizer = try browser.fc_identity_pool.create(browser.allocator);
         identity_finalizer.* = .{
             .browser = browser,
-            .page = page,
+            .group = group,
             .identity = ctx.identity,
             .finalizer_ptr_id = finalizer_ptr_id,
             .identity_key = identity_key,
@@ -1534,14 +1586,14 @@ fn resolveT(comptime T: type, value: *T) Resolved {
 
                     // If done, the owning scope (page / isolated world) was already
                     // torn down: its identity.deinit() reset our Global and the FC
-                    // was already released. The page, identity_map and finalizer_ptr_id
-                    // are all stale (the Page may even be reused by a later Session),
+                    // was already released. The group, identity_map and finalizer_ptr_id
+                    // are all stale (the memory may even be reused by a later Session),
                     // so we must not dereference them — just free ourselves (defer).
                     if (identity_finalizer.done) {
                         return;
                     }
 
-                    const page = identity_finalizer.page;
+                    const group = identity_finalizer.group;
                     const identity_key = identity_finalizer.identity_key;
 
                     // Clean up the identity map entry: the object is being collected,
@@ -1552,7 +1604,7 @@ fn resolveT(comptime T: type, value: *T) Resolved {
                     }
 
                     const finalizer_ptr_id = identity_finalizer.finalizer_ptr_id;
-                    const fc = page.finalizer_callbacks.getPtr(finalizer_ptr_id) orelse return;
+                    const fc = group.finalizer_callbacks.getPtr(finalizer_ptr_id) orelse return;
 
                     {
                         // Unlink this identity from the FC's intrusive list
@@ -1580,13 +1632,13 @@ fn resolveT(comptime T: type, value: *T) Resolved {
                     if (fc.identity_count == 0) {
                         // Last identity - clean up the FC.
                         // Remove from map before releaseRef to prevent address reuse issues.
-                        _ = page.finalizer_callbacks.remove(finalizer_ptr_id);
-                        FT.releaseRef(@ptrFromInt(finalizer_ptr_id), page);
+                        _ = group.finalizer_callbacks.remove(finalizer_ptr_id);
+                        FT.releaseRef(@ptrFromInt(finalizer_ptr_id), group);
                     }
                 }
 
-                fn releaseRefFromZig(ptr_id: usize, page: *Page) void {
-                    FT.releaseRef(@ptrFromInt(ptr_id), page);
+                fn releaseRefFromZig(ptr_id: usize, group: *PageGroup) void {
+                    FT.releaseRef(@ptrFromInt(ptr_id), group);
                 }
             };
             break :blk .{
@@ -1741,7 +1793,7 @@ fn createFinalizerCallback(
     // The most specific value where finalizers are defined
     // What actually gets acquired / released / deinit
     finalizer_ptr_id: usize,
-    release_ref: *const fn (ptr_id: usize, page: *Page) void,
+    release_ref: *const fn (ptr_id: usize, group: *PageGroup) void,
 ) FinalizerCallback {
     return .{
         .release_ref = release_ref,

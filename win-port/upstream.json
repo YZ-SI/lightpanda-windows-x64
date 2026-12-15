@@ -1,12 +1,12 @@
 {
   "browser": {
     "repository": "https://github.com/lightpanda-io/browser",
-    "tag": "1.0.5",
-    "commit": "8f220d5b49d9ceb3065f6d2c1bb10356dbc12b7f"
+    "tag": "1.0.9",
+    "commit": "ef4003498e10b533ce9bb6a453d8890dfd97c8b1"
   },
   "zigV8": {
     "repository": "https://github.com/lightpanda-io/zig-v8-fork",
-    "commit": "0c73cd1732df59b34f4fe4105edba74c42604f3a"
+    "commit": "e06bef51487fe7dc33cc75773a27b3e0a478c0d1"
   },
   "v8": {
     "repository": "https://chromium.googlesource.com/v8/v8",

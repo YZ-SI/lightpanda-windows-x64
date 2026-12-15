@@ -20,6 +20,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const Event = @import("../Event.zig");
 const PaymentRequestUpdateEvent = @import("PaymentRequestUpdateEvent.zig");
@@ -43,6 +44,16 @@ const PaymentMethodChangeEventOptions = struct {
 const Options = Event.inheritOptions(PaymentMethodChangeEvent, PaymentMethodChangeEventOptions);
 
 pub fn init(typ: []const u8, opts_: ?Options, page: *Page) !*PaymentMethodChangeEvent {
+    return initWithTrusted(typ, opts_, page, false);
+}
+
+/// The event a payment UI's change of method fires at its PaymentRequest;
+/// it owns `method_details` once created.
+pub fn initTrusted(method_name: []const u8, method_details: ?js.Object.Global, page: *Page) !*PaymentMethodChangeEvent {
+    return initWithTrusted("paymentmethodchange", .{ .methodName = method_name, .methodDetails = method_details }, page, true);
+}
+
+fn initWithTrusted(typ: []const u8, opts_: ?Options, page: *Page, comptime trusted: bool) !*PaymentMethodChangeEvent {
     const arena = try page.getArena(.tiny, "PaymentMethodChangeEvent");
     errdefer arena.release();
     const type_string = try String.init(arena.allocator(), typ, .{});
@@ -59,11 +70,11 @@ pub fn init(typ: []const u8, opts_: ?Options, page: *Page) !*PaymentMethodChange
         },
     );
 
-    Event.populatePrototypes(event, opts, false);
+    Event.populatePrototypes(event, opts, trusted);
     return event;
 }
 
-pub fn deinit(self: *PaymentMethodChangeEvent, _: *Page) void {
+pub fn deinit(self: *PaymentMethodChangeEvent, _: *PageGroup) void {
     if (self._method_details) |d| {
         d.release();
     }

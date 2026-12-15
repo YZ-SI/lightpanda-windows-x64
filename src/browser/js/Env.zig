@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("js.zig");
 const bridge = @import("bridge.zig");
 const Context = @import("Context.zig");
+const Anchor = @import("handle.zig").Anchor;
 const WasmStreaming = @import("WasmStreaming.zig");
 const Isolate = @import("Isolate.zig");
 const Platform = @import("Platform.zig");
@@ -285,6 +286,8 @@ const ContextParams = struct {
     call_arena: Allocator,
     local_arena: Allocator,
     debug_name: []const u8 = "Context",
+    // For an isolated world, this is the main world of its `Frame`.
+    main_world: ?*Context = null,
 };
 
 pub fn createContext(self: *Env, frame: *Frame, params: ContextParams) !*Context {
@@ -362,6 +365,16 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     errdefer page.releaseOrigin(origin);
 
     const context = try context_arena.create(Context);
+
+    // `Anchor` is owned by the `PageGroup` and `Context` holds a pointer to
+    // it. An `Anchor` can, and is going to, outlive the `Context`.
+    const anchor = try page.arena.create(Anchor);
+    anchor.* = .{
+        .context = context,
+        .page_group = page.group,
+        .main = if (params.main_world) |main| main.anchor else anchor,
+    };
+
     context.* = .{
         .env = self,
         .global = if (comptime is_frame) .{ .frame = global } else .{ .worker = global },
@@ -370,6 +383,7 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
         .page = page,
         .isolate = isolate,
         .arena = context_arena,
+        .anchor = anchor,
         .handle = context_global,
         .templates = self.templates,
         .call_arena = params.call_arena,
@@ -401,7 +415,7 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     const identity_key = if (comptime is_frame) js.Identity.keyOf(global.window) else switch (global._type) {
         inline else => |scope| js.Identity.keyOf(scope),
     };
-    const gop = try params.identity.identity_map.getOrPut(params.identity_arena, identity_key);
+    const gop = try params.identity.identity_map.getOrPut(params.identity.allocator, identity_key);
     if (gop.found_existing == false) {
         var global_global: v8.Global = undefined;
         v8.v8__Global__New(isolate.handle, global_obj, &global_global);
@@ -444,9 +458,10 @@ pub fn hideServiceWorker(self: *const Env, comptime is_frame: bool, v8_context: 
 // origin must not see. Like serviceWorker, they're baked into the snapshot, so
 // they're deleted per context rather than never added.
 pub fn hideSecureContextInterfaces(self: *const Env, v8_context: *const v8.Context, global_obj: *const v8.Object) void {
-    inline for (.{ "payment_request", "payment_response", "payment_request_update_event", "payment_method_change_event" }) |name| {
+    inline for (.{ "payment_request", "payment_response", "payment_request_update_event", "payment_method_change_event", "clipboard_interface" }) |name| {
         self.deleteGlobal(v8_context, global_obj, name);
     }
+    self.deletePrototypeMember(v8_context, global_obj, "navigator", "clipboard");
 }
 
 fn deleteGlobal(self: *const Env, v8_context: *const v8.Context, global_obj: *const v8.Object, comptime name: []const u8) void {
@@ -605,7 +620,8 @@ fn reportRejectedPromise(ctx: *Context, promise: js.Promise, reason: js.Value) v
         return;
     }
 
-    const location = reason.errorLocation(ctx.call_arena) catch js.Value.ErrorLocation{};
+    const thrown: js.Thrown = .{ .value = reason };
+    const location = thrown.errorLocation(ctx.call_arena) catch js.Value.ErrorLocation{};
     log.warn(.page_error, "unhandled rejection", .{
         .reason = reason.toStringSlice() catch "Unknown reason",
         .url = location.url,
@@ -659,6 +675,15 @@ pub fn msToNextTask(self: *Env) ?u64 {
     var next_task: u64 = std.math.maxInt(u64);
     for (self.contexts.items) |ctx| {
         const candidate = ctx.scheduler.msToNext() orelse continue;
+        next_task = @min(candidate, next_task);
+    }
+    return if (next_task == std.math.maxInt(u64)) null else next_task;
+}
+
+pub fn msToNextBlockingTask(self: *Env) ?u64 {
+    var next_task: u64 = std.math.maxInt(u64);
+    for (self.contexts.items) |ctx| {
+        const candidate = ctx.scheduler.msToNextBlocking() orelse continue;
         next_task = @min(candidate, next_task);
     }
     return if (next_task == std.math.maxInt(u64)) null else next_task;
@@ -942,14 +967,15 @@ fn promiseRejectCallback(message_handle: v8.PromiseRejectMessage) callconv(.c) v
         }
     }
 
+    // V8 only gives the reason with the rejection itself: read it off the promise.
     switch (ctx.global) {
         .frame => |frame| {
-            _ = frame.window.unhandledPromiseRejection(false, promise, rejection.reason(), frame) catch |err| {
+            _ = frame.window.unhandledPromiseRejection(false, promise, promise.result(), frame) catch |err| {
                 log.debug(.browser, "unhandled rejection handler", .{ .err = err, .target = "window" });
             };
         },
         .worker => |wsg| {
-            _ = wsg.unhandledPromiseRejection(false, promise, rejection.reason()) catch |err| {
+            _ = wsg.unhandledPromiseRejection(false, promise, promise.result()) catch |err| {
                 log.debug(.browser, "unhandled rejection handler", .{ .err = err, .target = "worker" });
             };
         },
@@ -960,7 +986,7 @@ fn promiseRejectCallback(message_handle: v8.PromiseRejectMessage) callconv(.c) v
 // *should* have a TryCatch at every Zig-initiated call, so this is almost
 // certainly from a queueMicrotask callback. report it.
 // If you remove this, V8 will print errors to stdout on its own.
-fn messageCallback(_: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) void {
+fn messageCallback(message: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) void {
     const v8_isolate = v8.v8__Isolate__GetCurrent().?;
     const isolate = js.Isolate{ .handle = v8_isolate };
     const ctx, const v8_context = Context.fromIsolate(isolate) orelse return;
@@ -972,7 +998,12 @@ fn messageCallback(_: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) v
         .call_arena = ctx.call_arena,
     };
 
-    ctx.global.reportError(.{ .local = &local, .handle = data orelse return }) catch |err| {
+    // `data` is the exception; `message` was captured where it was thrown.
+    const thrown: js.Thrown = .{
+        .value = .{ .local = &local, .handle = data orelse return },
+        .message = message,
+    };
+    ctx.global.reportException(thrown) catch |err| {
         log.debug(.js, "report uncaught exception", .{ .err = err });
     };
 }
@@ -1003,6 +1034,8 @@ const DisabledApiNames = struct {
     payment_response: v8.Eternal,
     payment_request_update_event: v8.Eternal,
     payment_method_change_event: v8.Eternal,
+    clipboard: v8.Eternal,
+    clipboard_interface: v8.Eternal,
 
     fn init(isolate: *v8.Isolate) DisabledApiNames {
         var self: DisabledApiNames = undefined;
@@ -1016,6 +1049,8 @@ const DisabledApiNames = struct {
         intern(isolate, &self.payment_response, "PaymentResponse");
         intern(isolate, &self.payment_request_update_event, "PaymentRequestUpdateEvent");
         intern(isolate, &self.payment_method_change_event, "PaymentMethodChangeEvent");
+        intern(isolate, &self.clipboard, "clipboard");
+        intern(isolate, &self.clipboard_interface, "Clipboard");
         return self;
     }
 
@@ -1033,22 +1068,37 @@ const DisabledApiNames = struct {
 const PrivateSymbols = struct {
     const Private = @import("Private.zig");
 
+    // Each is created under its field name.
     child_nodes: Private,
+    children: Private,
     crypto_key_algorithm: Private,
     crypto_key_usages: Private,
+    css_rules: Private,
+    document_all: Private,
+    document_anchors: Private,
+    document_applets: Private,
+    // document.embeds and document.plugins: the same object.
+    document_embeds: Private,
+    document_forms: Private,
+    document_images: Private,
+    document_links: Private,
+    document_scripts: Private,
+    // Set on a WebGL object (WebGLBuffer, …) once bound, and once deleted
+    webgl_bound: Private,
+    webgl_deleted: Private,
 
     fn init(isolate: *v8.Isolate) PrivateSymbols {
-        return .{
-            .child_nodes = Private.init(isolate, "child_nodes"),
-            .crypto_key_algorithm = Private.init(isolate, "crypto_key_algorithm"),
-            .crypto_key_usages = Private.init(isolate, "crypto_key_usages"),
-        };
+        var self: PrivateSymbols = undefined;
+        inline for (@typeInfo(PrivateSymbols).@"struct".field_names) |name| {
+            @field(self, name) = Private.init(isolate, name);
+        }
+        return self;
     }
 
     fn deinit(self: *PrivateSymbols) void {
-        self.child_nodes.deinit();
-        self.crypto_key_algorithm.deinit();
-        self.crypto_key_usages.deinit();
+        inline for (@typeInfo(PrivateSymbols).@"struct".field_names) |name| {
+            @field(self, name).deinit();
+        }
     }
 };
 
@@ -1245,7 +1295,7 @@ test "Env: Worker context " {
     const worker = try @import("../webapi/Worker.zig").init("http://localhost:9582/src/browser/tests/testing.js", null, frame);
 
     var ls: js.Local.Scope = undefined;
-    worker._worker_scope._proto.js.localScope(&ls);
+    worker._worker_scope.?._proto.js.localScope(&ls);
     defer ls.deinit();
 
     try testing.expectEqual(true, (try ls.local.exec("typeof Node === 'undefined'", null)).isTrue());

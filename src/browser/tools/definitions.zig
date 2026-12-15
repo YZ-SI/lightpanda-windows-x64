@@ -30,6 +30,10 @@ const cascade_prose = @import("search.zig").cascade_prose;
 const inline_image_max_width = tools.inline_image_max_width;
 const inline_image_max_height = tools.inline_image_max_height;
 
+const popup_wait_property =
+    \\"waitForPopup": {"type":"boolean","default":true,"description":"Set false only on known pages where delayed popups can be ignored. Synchronous popups are still followed."}
+;
+
 /// Per-tool LLM-facing metadata. Tool identity (name + predicates) lives
 /// on the enclosing `Tool` enum; this struct just carries the strings.
 const url_params_schema = minify(
@@ -122,7 +126,7 @@ pub fn of(tool: Tool) Definition {
             ),
         },
         .screenshot => .{
-            .description = std.fmt.comptimePrint("Render the page, or one node, as a PNG: the text layout Lightpanda computes, not a pixel-accurate browser rendering (no images, fonts or CSS colours). With `path`, writes the file at full size and returns its location; without it, returns the image inline where the client can display one, at most {d}px wide and {d}px tall. Use it to see spatial layout; read content with `markdown`/`tree`.", .{ inline_image_max_width, inline_image_max_height }),
+            .description = std.fmt.comptimePrint("Render the page, or one node, as a PNG. Not a pixel-accurate browser rendering (no images, fonts or CSS colours). Mode `reader` (default) flows the text into one readable column; mode `layout` outlines every box where the page's layout places it, with its text, at the coordinates clicks and hit-testing use. With `path`, writes the file at full size and returns its location; without it, returns the image inline where the client can display one, at most {d}px wide and {d}px tall. Use it to see spatial layout; read content with `markdown`/`tree`.", .{ inline_image_max_width, inline_image_max_height }),
             .summary = "Screenshot of the page or a node",
             .input_schema = minify(
                 \\{
@@ -132,6 +136,7 @@ pub fn of(tool: Tool) Definition {
                 \\    "selector": { "type": "string", "description": "Optional CSS selector. When set, render only that element." },
                 \\    "backendNodeId": { "type": "integer", "description": "Optional backend node ID. When set, render only that node. 0 is treated as omitted." },
                 \\    "fullPage": { "type": "boolean", "description": "Render the whole content height instead of one viewport. Defaults to false." },
+                \\    "mode": { "type": "string", "enum": ["reader", "layout"], "description": "Optional. `reader` (default): the text in one readable column. `layout`: boxes where the page's layout places them." },
                 \\    "strip": { "type": "object", "description": "Optional. Omit element groups from the render; same groups as the html tool's strip (`js`, `css`, `ui`, `invisible`, `shell`, `clutter`).", "properties": { "js": { "type": "boolean" }, "css": { "type": "boolean" }, "ui": { "type": "boolean" }, "invisible": { "type": "boolean" }, "shell": { "type": "boolean" }, "clutter": { "type": "boolean" } } },
                 \\    "url": { "type": "string", "description": "Optional URL to navigate to before rendering. An empty string is treated as omitted." },
                 \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds. Defaults to 10000." }
@@ -162,7 +167,7 @@ pub fn of(tool: Tool) Definition {
                 \\  "properties": {
                 \\    "script": { "type": "string", "description": "JavaScript run in the page context. A bare trailing expression, or `return` with top-level `await`, is the result." },
                 \\    "url": { "type": "string", "description": "Optional URL to navigate to before evaluating. An empty string is treated as omitted." },
-                \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds. Defaults to 10000." },
+                \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds for the navigation to `url`; it does not bound the script. Defaults to 10000." },
                 \\    "save": { "type": "string", "description": "Optional bridge-store key. The evaluate's return value is stored under this name and re-exposed as `lp.<name>` to subsequent evaluates. Objects, arrays, and strings are serialized automatically — no JSON.stringify needed." }
                 \\  },
                 \\  "required": ["script"]
@@ -171,7 +176,7 @@ pub fn of(tool: Tool) Definition {
         },
         .extract => .{
             .description =
-            \\Extract structured data from the current page (navigate first). `schema` is a JSON object (passed as a string) mapping output field names to CSS-selector specs. It is NOT a JSON Schema — no "type"/"properties" wrappers; the keys ARE your output fields. Value shapes:
+            \\Extract structured data from the current page (navigate first). `schema` is a JSON object mapping output field names to CSS-selector specs. It is NOT a JSON Schema — no "type"/"properties" wrappers; the keys ARE your output fields. Value shapes:
             \\```text
             \\"<sel>"                                → first match's text (trimmed; null if no match)
             \\["<sel>"]                              → every match's text (string[])
@@ -197,7 +202,7 @@ pub fn of(tool: Tool) Definition {
                 \\{
                 \\  "type": "object",
                 \\  "properties": {
-                \\    "schema": { "type": "string", "description": "Extraction schema as a string: a JSON object literal mapping output field names to CSS-selector specs (see tool description). Not a JSON Schema." },
+                \\    "schema": { "type": "object", "description": "Extraction schema: an object mapping output field names to CSS-selector specs (see tool description). Not a JSON Schema." },
                 \\    "save": { "type": "string", "description": "Optional bridge-store key. The extracted JSON is stored under this name and exposed as `lp.<name>` in subsequent /evaluate calls." }
                 \\  },
                 \\  "required": ["schema"]
@@ -294,9 +299,18 @@ pub fn of(tool: Tool) Definition {
             .input_schema = url_params_schema,
         },
         .detectForms => .{
-            .description = "List the forms on the page as JSON: each form's `backendNodeId`, `action`, `method` and `fields`, where each field has `backendNodeId`, `tagName`, `name`, `inputType`, `required`, `disabled`, and when present `value`, `placeholder` and select `options`. Use it before filling a form to see every field it expects. It returns no CSS selectors; get one per field with `nodeDetails` so the fill calls stay replayable. If a url is provided, it navigates there first.",
+            .description = "List the forms on the page as JSON: each form's `backendNodeId`, `action`, `method` and `fields`, where each field has `backendNodeId`, `tagName`, `name`, `inputType`, `required`, `disabled`, and when present `value`, `placeholder` and select `options`. Use it before filling a form to see every field it expects. Pass `includeValidation` to also get each field's `validationMessage`, e.g. when a submit stays on the same page. It returns no CSS selectors; get one per field with `nodeDetails` so the fill calls stay replayable. If a url is provided, it navigates there first.",
             .summary = "List forms and their fields",
-            .input_schema = url_params_schema,
+            .input_schema = minify(
+                \\{
+                \\  "type": "object",
+                \\  "properties": {
+                \\    "url": { "type": "string", "description": "Optional URL to navigate to before processing. An empty string is treated as omitted." },
+                \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds. Defaults to 10000." },
+                \\    "includeValidation": { "type": "boolean", "description": "Include non-empty validationMessage. Custom password messages use a generic error. Defaults to false." }
+                \\  }
+                \\}
+            ),
         },
         .click => .{
             .description = "Click on an interactive element. Provide either a CSS selector (preferred for reproducibility) or a backendNodeId. Returns the current page URL and title after the click.",
@@ -306,7 +320,8 @@ pub fn of(tool: Tool) Definition {
                 \\  "type": "object",
                 \\  "properties": {
                 \\    "selector": { "type": "string", "description": "CSS selector of the element to click. Preferred over backendNodeId." },
-                \\    "backendNodeId": { "type": "integer", "description": "The backend node ID of the element to click." }
+                \\    "backendNodeId": { "type": "integer", "description": "The backend node ID of the element to click." },
+            ++ popup_wait_property ++
                 \\  }
                 \\}
             ),
@@ -407,7 +422,8 @@ pub fn of(tool: Tool) Definition {
                 \\  "properties": {
                 \\    "key": { "type": "string", "description": "The key to press (e.g. 'Enter', 'Tab', 'a')." },
                 \\    "selector": { "type": "string", "description": "Optional CSS selector of the element to target. Preferred over backendNodeId." },
-                \\    "backendNodeId": { "type": "integer", "description": "Optional backend node ID of the element to target. Defaults to the document when neither selector nor backendNodeId is provided; 0 is treated as omitted." }
+                \\    "backendNodeId": { "type": "integer", "description": "Optional backend node ID of the element to target. Defaults to the focused element (document.activeElement) when neither selector nor backendNodeId is provided; 0 is treated as omitted." },
+            ++ popup_wait_property ++
                 \\  },
                 \\  "required": ["key"]
                 \\}

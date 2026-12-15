@@ -9,8 +9,8 @@ Export the patch from the last accepted source commit, then prepare a worktree f
 ```powershell
 $repo = (Resolve-Path .).Path
 $flow = Join-Path $repo 'win-port/release'
-$previousBase = '8f220d5b49d9ceb3065f6d2c1bb10356dbc12b7f'
-$previousPort = '1.0.5-windows'
+$previousBase = 'ef4003498e10b533ce9bb6a453d8890dfd97c8b1'
+$previousPort = '1.0.9-windows'
 $patch = Join-Path $env:TEMP 'lightpanda-windows-source.patch'
 $runRoot = 'D:\lp-runs'
 
@@ -36,7 +36,7 @@ Set `$tag` to the prepared official tag. Add `-SyncV8` when synchronizing a fres
 
 ## Verify the ZIP
 
-Install Python and Node on Windows. Prepare the official [Lightpanda demo](https://github.com/lightpanda-io/demo) dependencies with `npm ci --ignore-scripts`. The 1.0.5 check used demo commit `dc2626bc413af87e1e87ea779caddbf31fe8aea5`. Use WSL with Python 3 and curl to run the checksum-verified official Linux binary for comparison. An attached Windows console is required for the Ctrl+Break test.
+Install Python and Node on Windows. Prepare the official [Lightpanda demo](https://github.com/lightpanda-io/demo) dependencies with `npm ci --ignore-scripts`. The package checks use demo commit `dc2626bc413af87e1e87ea779caddbf31fe8aea5`. Use WSL with Python 3 and curl to run the checksum-verified official Linux binary for comparison. An attached Windows console is required for the Ctrl+Break test.
 
 ```powershell
 & "$flow\verify-package.ps1" -RunDirectory $run -V8Source $v8Source `
@@ -49,4 +49,4 @@ The package step reconstructs the source tree from the official commit and verif
 
 Review the version, supported behavior, test coverage and limits, corresponding source and dependencies, and checksums. Record which Windows versions you tested and whether the ZIP was run on a clean installation. After the maintainer approves the candidate, publish the ZIP, `windows-source.patch`, `build.windows.json` and `SHA256SUMS.txt` together. Point the GitHub release tag at the commit used to build the executable. Use that source commit and official base for the next update.
 
-Upstream `1.0.5` produces `lightpanda-1.0.5-windows.zip`, the GitHub release tag `1.0.5-windows`, and the executable version `1.0.5+windows`. Set the same `-Revision` on the build and package commands to identify a local attempt in the run directory.
+Upstream `1.0.9` produces `lightpanda-1.0.9-windows.zip`, the GitHub release tag `1.0.9-windows`, and the executable version `1.0.9+windows`. Set the same `-Revision` on the build and package commands to identify a local attempt in the run directory.

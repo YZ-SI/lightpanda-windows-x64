@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const DOMMatrix = @import("DOMMatrix.zig");
 
 const DOMMatrixReadOnly = @This();
@@ -66,7 +67,7 @@ pub fn init(init_: ?js.Value, exec: *const js.Execution) !*DOMMatrixReadOnly {
     return createBare(parsed.m, parsed.is_2d, exec.page);
 }
 
-pub fn deinit(self: *DOMMatrixReadOnly, _: *Page) void {
+pub fn deinit(self: *DOMMatrixReadOnly, _: *PageGroup) void {
     self._arena.release();
 }
 
@@ -74,8 +75,8 @@ pub fn acquireRef(self: *DOMMatrixReadOnly) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *DOMMatrixReadOnly, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *DOMMatrixReadOnly, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 fn createBare(m: [16]f64, is_2d: bool, page: *Page) !*DOMMatrixReadOnly {
@@ -648,10 +649,6 @@ fn getF(self: *const DOMMatrixReadOnly) f64 {
     return self._m[13];
 }
 
-fn getIs2D(self: *const DOMMatrixReadOnly) bool {
-    return self._is_2d;
-}
-
 fn getIsIdentity(self: *const DOMMatrixReadOnly) bool {
     const id = identity();
     for (0..16) |i| {
@@ -1004,7 +1001,7 @@ pub const JsApi = struct {
     pub const m43 = bridge.accessor(getM(14), null, .{});
     pub const m44 = bridge.accessor(getM(15), null, .{});
 
-    pub const is2D = bridge.accessor(DOMMatrixReadOnly.getIs2D, null, .{});
+    pub const is2D = bridge.fastAccessor("_is_2d", null);
     pub const isIdentity = bridge.accessor(DOMMatrixReadOnly.getIsIdentity, null, .{});
 
     pub const translate = bridge.function(DOMMatrixReadOnly.translate, .{});

@@ -268,6 +268,14 @@ pub fn handle(req: *std.http.Server.Request) !void {
         return systemOne(req, req_allocator);
     }
 
+    if (std.mem.eql(u8, path, "/xhr/invalid_content_type")) {
+        return req.respond("{\"over\":\"9000!!!\"}", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "application/json, charset=utf-8" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/xhr/redirect")) {
         return req.respond("", .{
             .status = .found,
@@ -309,6 +317,21 @@ pub fn handle(req: *std.http.Server.Request) !void {
             .status = .found,
             .extra_headers = &.{
                 .{ .name = "Location", .value = "/redirect-target" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/307-echo-body")) {
+        // A 307 keeps the method and the body: /echo_body shows the body
+        // that was sent again.
+        var body_buf: [4096]u8 = undefined;
+        if (req.head.method.requestHasBody()) {
+            _ = try req.readerExpectNone(&body_buf).allocRemaining(req_allocator, .limited(body_buf.len));
+        }
+        return req.respond("", .{
+            .status = .temporary_redirect,
+            .extra_headers = &.{
+                .{ .name = "Location", .value = "/echo_body" },
             },
         });
     }
@@ -445,6 +468,23 @@ pub fn handle(req: *std.http.Server.Request) !void {
     if (std.mem.eql(u8, path, "/xhr/404")) {
         return req.respond("Not Found", .{
             .status = .not_found,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain" },
+            },
+        });
+    }
+
+    // Plain text documents in a legacy encoding and in UTF-16 (BOM only).
+    if (std.mem.eql(u8, path, "/src/browser/tests/latin1.txt")) {
+        return req.respond("caf\xe9 & <b>", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain; charset=iso-8859-1" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/src/browser/tests/utf16le.txt")) {
+        return req.respond("\xff\xfec\x00a\x00f\x00\xe9\x00<\x00", .{
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "text/plain" },
             },
@@ -645,6 +685,72 @@ pub fn handle(req: *std.http.Server.Request) !void {
         return req.respond("untyped", .{});
     }
 
+    if (std.mem.eql(u8, path, "/xhr/latin1")) {
+        return req.respond("caf\xe9", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain; charset=iso-8859-1" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/xhr/shift_jis")) {
+        return req.respond("\x82\xa0\x93\xfa", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain; charset=Shift_JIS" },
+            },
+        });
+    }
+
+    // Latin-1 documents for responseXML and responseType "document".
+    if (std.mem.eql(u8, path, "/xhr/latin1.html")) {
+        return req.respond("<p>caf\xe9</p>", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html; charset=windows-1252" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/xhr/latin1_meta.html")) {
+        return req.respond("<meta charset=windows-1252><p>caf\xe9</p>", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/xhr/latin1.xml")) {
+        return req.respond("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r>caf\xe9</r>", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/xml" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/xhr/latin1_header.xml")) {
+        return req.respond("<r>caf\xe9</r>", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "application/xml; charset=iso-8859-1" },
+            },
+        });
+    }
+
+    // A UTF-8 BOM that contradicts the Content-Type charset.
+    if (std.mem.eql(u8, path, "/xhr/utf8_bom.html")) {
+        return req.respond("\xEF\xBB\xBF<p>caf\xC3\xA9</p>", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html; charset=windows-1252" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/xhr/utf16le_bom")) {
+        return req.respond("\xFF\xFEh\x00i\x00", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/xhr/binary")) {
         return req.respond(&.{ 0, 0, 1, 2, 0, 0, 9 }, .{
             .extra_headers = &.{
@@ -770,6 +876,16 @@ pub fn handle(req: *std.http.Server.Request) !void {
         });
     }
 
+    if (std.mem.eql(u8, path, "/styles/images.css") or std.mem.eql(u8, path, "/styles/copy/images.css")) {
+        // css/computed_cascade.html: a relative url() is the sheet's. The
+        // copy: css/shadow_sheet_url.html, the same rules at another url
+        return req.respond(".ext-bg { background-image: url(rel.png); } .ext-bg-short { background: url('../up.png') no-repeat; }", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/css" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/styles/visibility.css")) {
         // Used by css/external_stylesheet.html — drives the visibility
         // cascade through StyleManager via Frame.loadExternalStylesheet
@@ -888,6 +1004,58 @@ pub fn handle(req: *std.http.Server.Request) !void {
         return req.respond(body.items, .{
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "text/css" },
+            },
+        });
+    }
+
+    // startsWith: a query string gives a distinct URL.
+    if (std.mem.startsWith(u8, path, "/media/30s.mp4")) {
+        return respondRange(req, @embedFile("browser/tests/fixtures/media/30s_faststart.mp4"), "video/mp4", true);
+    }
+    if (std.mem.startsWith(u8, path, "/media/30s.webm")) {
+        return respondRange(req, @embedFile("browser/tests/fixtures/media/30s.webm"), "video/webm", true);
+    }
+    // Its moov is after more media data than one request reads.
+    if (std.mem.startsWith(u8, path, "/media/moov_last.mp4")) {
+        return respondRange(req, @embedFile("browser/tests/fixtures/media/30s_moov_last.mp4"), "video/mp4", true);
+    }
+    if (std.mem.startsWith(u8, path, "/media/redirect.mp4")) {
+        return req.respond("", .{
+            .status = .found,
+            .extra_headers = &.{
+                .{ .name = "Location", .value = "/media/moov_last.mp4?redirected" },
+            },
+        });
+    }
+    if (std.mem.startsWith(u8, path, "/media/no_range.mp4")) {
+        return respondRange(req, @embedFile("browser/tests/fixtures/media/30s_moov_last.mp4"), "video/mp4", false);
+    }
+    if (std.mem.startsWith(u8, path, "/media/page.mp4")) {
+        return req.respond("<!DOCTYPE html><p>not a video", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html" },
+            },
+        });
+    }
+    if (std.mem.startsWith(u8, path, "/media/error.mp4")) {
+        return req.respond("{\"error\":\"stream unavailable\"}", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "application/json" },
+            },
+        });
+    }
+    if (std.mem.startsWith(u8, path, "/media/live.m3u8")) {
+        return req.respond("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nsegment0.ts\n", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain" },
+            },
+        });
+    }
+    if (std.mem.startsWith(u8, path, "/media/404")) {
+        return req.respond("not here", .{
+            .status = .not_found,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain" },
             },
         });
     }
@@ -1061,17 +1229,19 @@ pub fn handle(req: *std.http.Server.Request) !void {
         });
     }
 
-    if (std.mem.eql(u8, path, "/echo_body")) {
+    if (std.mem.eql(u8, path, "/echo_body") or std.mem.startsWith(u8, path, "/echo_body?charset=")) {
         // Echo the request body back verbatim, so tests can assert on the bytes
-        // a request actually sent rather than just on its status.
+        // a request actually sent rather than just on its status. `?charset=`
+        // sets the charset the response declares.
         var body_buf: [4096]u8 = undefined;
         const body = if (req.head.method.requestHasBody())
             try req.readerExpectNone(&body_buf).allocRemaining(req_allocator, .limited(body_buf.len))
         else
             "";
+        const charset = if (std.mem.findScalar(u8, path, '=')) |i| path[i + 1 ..] else "utf-8";
         return req.respond(body, .{
             .extra_headers = &.{
-                .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+                .{ .name = "Content-Type", .value = try std.fmt.allocPrint(req_allocator, "text/plain; charset={s}", .{charset}) },
             },
         });
     }
@@ -1563,4 +1733,37 @@ fn pickOption(arena: std.mem.Allocator, options: std.json.ObjectMap, hint: ?[]co
         if (std.ascii.findIgnoreCase(described, wanted) != null) return key;
     }
     return null;
+}
+
+// A `Range: bytes=a-b` request gets a 206 with that slice, when `ranges`.
+fn respondRange(req: *std.http.Server.Request, body: []const u8, content_type: []const u8, ranges: bool) !void {
+    var range: ?[]const u8 = null;
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "range")) range = h.value;
+    }
+    const spec = range orelse "";
+    if (ranges == false or std.mem.startsWith(u8, spec, "bytes=") == false) {
+        return req.respond(body, .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = content_type },
+            },
+        });
+    }
+    const dash = std.mem.findScalar(u8, spec, '-') orelse return error.BadRange;
+    const start = try std.fmt.parseInt(usize, spec["bytes=".len..dash], 10);
+    const last = if (dash + 1 < spec.len) try std.fmt.parseInt(usize, spec[dash + 1 ..], 10) else body.len - 1;
+    if (start >= body.len) {
+        return req.respond("", .{ .status = .range_not_satisfiable });
+    }
+    const end = @min(last + 1, body.len);
+    var buf: [64]u8 = undefined;
+    const content_range = try std.mem.print(&buf, "bytes {d}-{d}/{d}", .{ start, end - 1, body.len });
+    return req.respond(body[start..end], .{
+        .status = .partial_content,
+        .extra_headers = &.{
+            .{ .name = "Content-Type", .value = content_type },
+            .{ .name = "Content-Range", .value = content_range },
+        },
+    });
 }

@@ -28,6 +28,7 @@ const HttpClient = @import("../network/HttpClient.zig");
 
 const Node = @import("webapi/Node.zig");
 const Selector = @import("webapi/selector/Selector.zig");
+const SelectorParser = @import("webapi/selector/Parser.zig");
 
 const log = lp.log;
 
@@ -311,7 +312,7 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
         const frame = &page.frame;
         switch (frame._parse_state) {
             .err => |err| {
-                frame._parse_state = .{ .raw_done = @errorName(err) };
+                frame._parse_state = .raw_done;
                 condition.status = .{ .err = err };
             },
             .raw_done => {
@@ -326,13 +327,15 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
                 }
             },
             .html, .complete => {
+                const no_root_navigation = frame._queued_navigation == null;
+                const page_done = is_done and no_root_navigation;
                 const met = switch (condition.until) {
-                    .done => is_done,
+                    .done => page_done,
                     .domcontentloaded => frame._load_state == .load or frame._load_state == .complete,
                     .load => frame._load_state == .complete,
                     .networkidle => network_idle_held,
                     .networkalmostidle => network_almost_idle_held,
-                    .settled => frame._load_state == .complete and page.settle.pending == 0,
+                    .settled => frame._load_state == .complete and page.settle.pending == 0 and no_root_navigation,
                 };
 
                 // `met` resolves the condition. Otherwise, as long as there's
@@ -340,7 +343,7 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
                 // ticking. `is_done` means the page went fully idle without
                 // reaching the goal — there's nothing left to wait on, so
                 // resolve rather than spin forever.
-                if (met or is_done) {
+                if (met or page_done) {
                     condition.status = .complete;
                 } else {
                     want_http_tick = true;
@@ -419,12 +422,18 @@ pub fn waitUntil(self: *Runner, frame_id: u32, timeout_ms: u32, condition: anyty
 }
 
 pub fn waitForSelector(self: *Runner, frame_id: u32, input: [:0]const u8, timeout_ms: u32) !*Node.Element {
+    if (input.len == 0) {
+        return error.SyntaxError;
+    }
+
     const arena = try self.session.getArena(.small, "Runner.waitForSelector");
     defer arena.release();
 
-    const selector = try Selector.parseLeaky(arena.allocator(), input);
+    const selector = try SelectorParser.parseAll(arena.allocator(), input);
     for (selector) |s| {
-        if (!s.hasPseudoElement()) break;
+        if (s.hasPseudoElement() == false) {
+            break;
+        }
     } else return error.InvalidSelector;
 
     var match: SelectorMatch = .{ .session = self.session, .frame_id = frame_id, .selector = selector };
@@ -468,12 +477,12 @@ pub fn waitForScript(self: *Runner, frame_id: u32, src: [:0]const u8, timeout_ms
         try_catch.init(&ls.local);
         defer try_catch.deinit();
 
-        const s = ls.local.compile(src, "wait_script") catch |err| {
+        const result = ls.local.compile(src, "wait_script", .{}) catch |err| {
             const caught = try_catch.caughtOrError(frame.local_arena, err);
             log.err(.app, "wait script error", .{ .err = caught });
             return error.ScriptError;
         };
-        break :blk s.getUnboundScript().persist(ls.local.isolate);
+        break :blk result.script.getUnboundScript().persist(ls.local.isolate);
     };
     defer compiled.deinit();
 
@@ -783,6 +792,16 @@ test "Runner: settled waits for load work, not for intervals, long timeouts or p
     try testing.expectEqual(true, lp.datetime.milliTimestamp(.boot) - start < 2000);
     _ = try runner.waitForSelector(page.frame_id, "#settled", 0);
     try testing.expectEqual(0, page.page().?.settle.pending);
+}
+
+test "Runner: settled waits for a top-level navigation queued by load work" {
+    const page = try testing.pageTest("runner/settled_redirect.html", .{ .wait_until_done = false });
+    defer page.close();
+
+    var runner = page.session.runner(.{});
+    try runner.waitForFrame(page.frame_id, 3000, .{ .until = .settled });
+    const frame = page.frame().?;
+    try testing.expectEqual(true, std.mem.endsWith(u8, frame.url, "runner/runner1.html"));
 }
 
 test "Runner: settled is load when load starts nothing" {

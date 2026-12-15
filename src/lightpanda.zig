@@ -27,6 +27,7 @@ comptime {
 pub const log = @import("log.zig");
 pub const mcp = @import("mcp.zig");
 pub const App = @import("App.zig");
+pub const Cloud = @import("Cloud.zig");
 pub const Arena = @import("Arena.zig");
 pub const Regex = @import("Regex.zig");
 pub const Config = @import("Config.zig");
@@ -46,6 +47,7 @@ pub const LimitedWriter = @import("LimitedWriter.zig");
 pub const SemanticTree = @import("SemanticTree.zig");
 pub const NodeRegistry = @import("NodeRegistry.zig");
 pub const crash_handler = @import("crash_handler.zig");
+pub const JsonEscapingWriter = @import("JsonEscapingWriter.zig");
 
 // for `zig build test-server`
 pub const test_routes = @import("test_routes.zig");
@@ -59,6 +61,7 @@ pub const pdf = @import("browser/pdf.zig");
 pub const URL = @import("browser/URL.zig");
 pub const dump = @import("browser/dump.zig");
 pub const Page = @import("browser/Page.zig");
+pub const PageGroup = @import("browser/PageGroup.zig");
 pub const Frame = @import("browser/Frame.zig");
 pub const forms = @import("browser/forms.zig");
 pub const links = @import("browser/links.zig");
@@ -66,6 +69,7 @@ pub const tools = @import("browser/tools.zig");
 pub const actions = @import("browser/actions.zig");
 pub const Browser = @import("browser/Browser.zig");
 pub const Session = @import("browser/Session.zig");
+pub const PaymentRequest = @import("browser/webapi/payment/PaymentRequest.zig");
 pub const markdown = @import("browser/markdown.zig");
 pub const screenshot = @import("browser/screenshot.zig");
 pub const RenderTree = @import("browser/RenderTree.zig");
@@ -173,6 +177,7 @@ pub const FetchOpts = struct {
     wait_selector: ?[:0]const u8 = null,
     dump: dump.Opts,
     dump_mode: ?Config.DumpFormat = null,
+    png_mode: screenshot.Mode = .layout,
     /// Dump only the first match instead of the document.
     selector: ?[:0]const u8 = null,
     /// Any page with an HTTP status >= 400 fails the fetch with `error.HttpError`.
@@ -448,6 +453,7 @@ fn followMarkdownAlternates(session: *Session, pages: []Session.PageHandle, erro
 
 fn writeResults(app: *App, opts: FetchOpts, pages: []const Session.PageHandle, errors: []?anyerror, alternates: []const bool) !void {
     const writer = opts.writer orelse return;
+    defer writer.flush() catch {};
 
     if (opts.json) {
         // A single url keeps the original bare-object output. Multiple urls are
@@ -525,14 +531,14 @@ const Binary = union(enum) {
 fn prepareBinary(arena: std.mem.Allocator, frame: *Frame, opts: FetchOpts) !Binary {
     const state = try RenderTree.resolve(arena, try dumpRoot(frame, opts.selector), opts.dump.strip, frame);
     return switch (opts.dump_mode.?) {
-        .png => .{ .png = try screenshot.preparePng(arena, state, pngOpts(frame), frame) },
+        .png => .{ .png = try screenshot.preparePng(arena, state, pngOpts(frame, opts), frame) },
         .pdf => .{ .pdf = try pdf.prepare(arena, state, .{}, frame) },
         else => unreachable,
     };
 }
 
-fn pngOpts(frame: *Frame) screenshot.Opts {
-    return .fromViewport(frame.page.getViewport(), true);
+fn pngOpts(frame: *Frame, opts: FetchOpts) screenshot.Opts {
+    return .fromViewport(frame.page.getViewport(), true, opts.png_mode);
 }
 
 fn dumpRoot(frame: *Frame, selector: ?[]const u8) !*Node {
@@ -553,16 +559,14 @@ fn dumpContent(app: *App, mode: Config.DumpFormat, opts: FetchOpts, frame: *Fram
         .html => try dump.render(state, opts.dump, writer, frame),
         .markdown => try markdown.dump(state, .{ .max_bytes = opts.dump.max_bytes }, writer, frame),
         .png => {
-            _ = try screenshot.png(arena.allocator(), state, pngOpts(frame), writer, frame);
+            _ = try screenshot.png(arena.allocator(), state, pngOpts(frame, opts), writer, frame);
         },
         .pdf => {
             try pdf.print(arena.allocator(), state, .{}, writer, frame);
         },
         .semantic_tree, .semantic_tree_text => {
-            var registry = NodeRegistry.init(app.allocator);
-            defer registry.deinit();
-
-            const st: SemanticTree = try .init(frame.call_arena, state.root, &registry, frame, .{
+            var last_id: NodeRegistry.Id = 0;
+            const st: SemanticTree = try .init(frame.call_arena, state.root, .{ .ephemeral = &last_id }, frame, .{
                 .prune = (mode == .semantic_tree_text),
             });
 
@@ -594,10 +598,12 @@ fn writeJsonEnvelope(writer: *std.Io.Writer, frame: ?*Frame, dump_mode: ?Config.
     try std.json.Stringify.value(.{
         .url = if (meta) |m| m.url else "",
         .http_status = if (meta) |m| m.status orelse 0 else 0,
+        .title = if (frame) |f| try f.getTitle() else null,
         .headers = if (meta) |m| m.headers else &.{},
         .dump = if (dump_mode) |mode| @tagName(mode) else "",
         .content = content,
         .@"error" = if (err) |e| @errorName(e) else null,
+        .terminated = if (frame) |f| f.js.env.terminatePending() else false,
         .bot_challenge = if (frame) |f| f._bot_challenge else null,
         .page_status = if (frame) |f| &f.page.status else null,
     }, .{}, writer);
@@ -695,7 +701,7 @@ pub const RC = struct {
         _ = self._refs.fetchAdd(1, .monotonic);
     }
 
-    pub fn release(self: *RC, value: anytype, page: *Page) void {
+    pub fn release(self: *RC, value: anytype, group: *PageGroup) void {
         const prev = self._refs.fetchSub(1, .acq_rel);
         assert(prev > 0, "release overflow", .{
             .type = @typeName(@TypeOf(value)),
@@ -708,7 +714,7 @@ pub const RC = struct {
             // weak-callback re-fire reads rc_poison instead of a
             // misleadingly-intact canary.
             self._canary = rc_poison;
-            value.deinit(page);
+            value.deinit(group);
         }
     }
 
@@ -731,6 +737,18 @@ test "writeJsonEnvelope: null frame" {
     }, aw.written());
     try testing.expect(std.mem.find(u8, aw.written(), "\"error\":null") != null);
     try testing.expect(std.mem.find(u8, aw.written(), "\"page_status\":null") != null);
+    try testing.expect(std.mem.find(u8, aw.written(), "\"title\":null") != null);
+}
+
+test "writeJsonEnvelope: title" {
+    var page = try testing.pageTest("structured_data.html", .{});
+    defer page.close();
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+
+    try writeJsonEnvelope(&aw.writer, page.frame().?, .markdown, "", null);
+    try testing.expectJson(.{ .title = "Blue Kettle", .dump = "markdown" }, aw.written());
 }
 
 test "writeJsonEnvelope: page status" {
@@ -744,6 +762,7 @@ test "writeJsonEnvelope: page status" {
     try writeJsonEnvelope(&aw.writer, page.frame().?, null, "", null);
     try testing.expectJson(.{
         .http_status = 200,
+        .terminated = false,
         .page_status = .{
             .js_errors = 2,
             .unsupported = .{ .webgl = 0, .canvas2d = 0 },

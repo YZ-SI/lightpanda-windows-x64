@@ -880,7 +880,7 @@ pub const Writer = struct {
             },
             .textarea => blk: {
                 const textarea = el.as(DOMNode.Element.Html.TextArea);
-                const val = textarea.getValue();
+                const val = try textarea.getValue(self.frame.local_arena);
                 if (val.len == 0) break :blk null;
                 break :blk val;
             },
@@ -1237,7 +1237,7 @@ fn writeName(
         .cdata => {
             const cd = node.subtype(DOMNode.CData);
             switch (cd._type) {
-                .text => {
+                .text, .cdata_section => {
                     try writeString(cd._data.str(), w);
                     return .contents;
                 },
@@ -1376,7 +1376,7 @@ fn writeAccessibleNameFallback(node: *DOMNode, writer: *std.Io.Writer, frame: *c
         switch (child._type) {
             .cdata => {
                 const cd = child.subtype(DOMNode.CData);
-                if (cd._type == .text) {
+                if (cd.is(DOMNode.CData.Text) != null) {
                     const content = std.mem.trim(u8, cd._data.str(), &std.ascii.whitespace);
                     if (content.len > 0) {
                         try writer.writeAll(content);
@@ -1536,10 +1536,8 @@ fn writeLabelName(
 ) !?AXSource {
     if (el.getId()) |id_value| {
         if (id_value.len > 0) {
-            if (node.ownerDocument(frame)) |doc| {
-                if (try label_index.lookup(doc.asNode(), id_value, frame.call_arena)) |label_el| {
-                    if (try writeLabelInnerText(temp_arena, label_el, frame, w)) return .label_element;
-                }
+            if (try label_index.lookup(node, id_value, frame.call_arena)) |label_el| {
+                if (try writeLabelInnerText(temp_arena, label_el, frame, w)) return .label_element;
             }
         }
     }
@@ -1652,7 +1650,11 @@ fn hiddenState(node: *DOMNode, frame: *Frame) Hidden {
     }
     const owner = elt.ownerFrame(frame) orelse return .visible;
     const style_manager = &owner._style_manager;
-    if (style_manager.isHidden(elt, .{})) {
+    if (style_manager.isHidden(elt, .{ .check_skipped = true })) {
+        return .pruned;
+    }
+    // content-visibility: hidden renders elt, but not its text
+    if (node != elt.asNode() and style_manager.contentSkip(elt) == .contents) {
         return .pruned;
     }
     return if (style_manager.hasVisibilityHiddenInherited(elt)) .invisible else .visible;
@@ -2083,6 +2085,9 @@ test "AXNode: writer prunes hidden and resolves labels" {
         "under-aria-hidden",
         "under-inert",
         "in-inert-shadow",
+        "under-content-visibility",
+        "under-content-visibility-text",
+        "under-until-found",
     };
     for (hidden_texts) |bad| {
         try testing.expect(findNode(nodes, null, bad) == null);

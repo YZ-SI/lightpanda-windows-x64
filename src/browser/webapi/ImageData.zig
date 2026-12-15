@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 
 const String = lp.String;
 const Execution = js.Execution;
@@ -119,13 +120,13 @@ fn validateDimension(value: usize) !void {
     }
 }
 
-pub fn deinit(self: *ImageData, page: *Page) void {
+pub fn deinit(self: *ImageData, group: *PageGroup) void {
     self._data.release();
-    page.factory.destroy(self);
+    group.factory.destroy(self);
 }
 
-pub fn releaseRef(self: *ImageData, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *ImageData, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *ImageData) void {
@@ -151,14 +152,6 @@ pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*ImageD
         ._height = height,
         ._data = try data.persist(),
     });
-}
-
-pub fn getWidth(self: *const ImageData) u32 {
-    return self._width;
-}
-
-pub fn getHeight(self: *const ImageData) u32 {
-    return self._height;
 }
 
 pub fn getData(self: *const ImageData) js.ArrayBufferRef(.uint8_clamped).Global {
@@ -207,8 +200,8 @@ pub const JsApi = struct {
     pub const pixelFormat = bridge.property("rgba-unorm8", .{ .template = false, .readonly = true });
 
     pub const data = bridge.accessor(ImageData.getData, null, .{});
-    pub const width = bridge.accessor(ImageData.getWidth, null, .{});
-    pub const height = bridge.accessor(ImageData.getHeight, null, .{});
+    pub const width = bridge.fastAccessor("_width", null);
+    pub const height = bridge.fastAccessor("_height", null);
 };
 
 const testing = @import("../../testing.zig");

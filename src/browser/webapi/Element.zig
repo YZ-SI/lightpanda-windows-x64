@@ -30,7 +30,6 @@ const user_input = @import("../frame/user_input.zig");
 const CSS = @import("CSS.zig");
 const Node = @import("Node.zig");
 const ShadowRoot = @import("ShadowRoot.zig");
-const TreeWalker = @import("TreeWalker.zig");
 const EventTarget = @import("EventTarget.zig");
 const collections = @import("collections.zig");
 const Sanitizer = @import("Sanitizer.zig");
@@ -471,7 +470,7 @@ pub fn getNamespaceURI(self: *const Element) ?[]const u8 {
 
 pub fn getNamespaceUri(self: *Element, frame: *Frame) ?[]const u8 {
     if (self._namespace != .unknown) return self._namespace.toUri();
-    return frame.page.element_namespace_uris.get(self);
+    return frame.page_group.element_namespace_uris.get(self);
 }
 
 pub fn lookupNamespaceURIForElement(self: *Element, prefix: ?[]const u8, frame: *Frame) ?[]const u8 {
@@ -813,6 +812,11 @@ pub fn hasAttributeInterned(self: *const Element, comptime name: []const u8) boo
     return self._attributes.hasInterned(name);
 }
 
+pub fn isHiddenUntilFound(self: *const Element) bool {
+    const value = self.getAttributeInterned("hidden") orelse return false;
+    return std.ascii.eqlIgnoreCase(value, "until-found") and self.getTag() != .embed;
+}
+
 /// Only HTML elements take the inert attribute. This is the element's own
 /// attribute; Node.isInert also checks its flat-tree ancestors.
 pub fn hasInertAttribute(self: *const Element) bool {
@@ -995,7 +999,7 @@ pub fn attachShadow(self: *Element, opts: ShadowRoot.AttachOptions, frame: *Fram
         break :blk custom._definition != null;
     };
     const page = frame.page;
-    try page.element_shadow_roots.put(page.arena, self, shadow_root);
+    try page.group.element_shadow_roots.put(page.arena, self, shadow_root);
     self._flags.shadow_host = true;
     Frame.change.shadowAttached(self, frame);
     return shadow_root;
@@ -1008,7 +1012,7 @@ pub fn hostedShadowRoot(self: *Element, frame: *const Frame) ?*ShadowRoot {
     if (!self._flags.shadow_host) {
         return null;
     }
-    return frame.page.element_shadow_roots.get(self);
+    return frame.page_group.element_shadow_roots.get(self);
 }
 
 pub fn insertAdjacentElement(
@@ -1096,7 +1100,7 @@ pub fn getAttributeNames(self: *const Element, frame: *Frame) ![][]const u8 {
 
 pub fn getAttributeNamedNodeMap(self: *Element, frame: *Frame) !*Attribute.NamedNodeMap {
     const page = frame.page;
-    const gop = try page.attribute_named_node_map_lookup.getOrPut(page.arena, @intFromPtr(self));
+    const gop = try page.group.attribute_named_node_map_lookup.getOrPut(page.arena, @intFromPtr(self));
     if (!gop.found_existing) {
         gop.value_ptr.* = try frame._factory.create(Attribute.NamedNodeMap{ ._element = self });
     }
@@ -1108,7 +1112,7 @@ pub fn getAttributeNamedNodeMap(self: *Element, frame: *Frame) !*Attribute.Named
 pub fn getOrCreateStyle(self: *Element, frame: *Frame) !*CSSStyleProperties {
     const owner = self.ownerFrame(frame) orelse frame;
     const page = frame.page;
-    const gop = try page.element_styles.getOrPut(page.arena, self);
+    const gop = try page.group.element_styles.getOrPut(page.arena, self);
     if (!gop.found_existing) {
         gop.value_ptr.* = try CSSStyleProperties.init(.{ .inline_style = self }, owner);
     }
@@ -1120,7 +1124,7 @@ pub fn existingStyle(self: *Element, frame: *Frame) ?*CSSStyleProperties {
     if (!self._flags.has_inline_style) {
         return null;
     }
-    return frame.page.element_styles.get(self);
+    return frame.page_group.element_styles.get(self);
 }
 
 /// The inline style object, parsed from the style attribute on first use;
@@ -1157,7 +1161,7 @@ pub fn setStyle(self: *Element, value: []const u8, frame: *Frame) !void {
 
 pub fn getClassList(self: *Element, frame: *Frame) !*collections.DOMTokenList {
     const page = frame.page;
-    const gop = try page.element_class_lists.getOrPut(page.arena, self);
+    const gop = try page.group.element_class_lists.getOrPut(page.arena, self);
     if (!gop.found_existing) {
         gop.value_ptr.* = try frame._factory.create(collections.DOMTokenList{
             ._element = self,
@@ -1179,7 +1183,7 @@ pub fn setPartList(self: *Element, value: String, frame: *Frame) !void {
 
 pub fn getPartList(self: *Element, frame: *Frame) !*collections.DOMTokenList {
     const page = frame.page;
-    const gop = try page.element_part_lists.getOrPut(page.arena, self);
+    const gop = try page.group.element_part_lists.getOrPut(page.arena, self);
     if (!gop.found_existing) {
         gop.value_ptr.* = try frame._factory.create(collections.DOMTokenList{
             ._element = self,
@@ -1191,7 +1195,7 @@ pub fn getPartList(self: *Element, frame: *Frame) !*collections.DOMTokenList {
 
 pub fn getRelList(self: *Element, frame: *Frame) !*collections.DOMTokenList {
     const page = frame.page;
-    const gop = try page.element_rel_lists.getOrPut(page.arena, self);
+    const gop = try page.group.element_rel_lists.getOrPut(page.arena, self);
     if (!gop.found_existing) {
         gop.value_ptr.* = try frame._factory.create(collections.DOMTokenList{
             ._element = self,
@@ -1209,7 +1213,7 @@ pub const TokenListLookup = std.AutoHashMapUnmanaged(TokenListKey, *collections.
 
 pub fn getTokenList(self: *Element, comptime attribute: TokenListAttribute, frame: *Frame) !*collections.DOMTokenList {
     const page = frame.page;
-    const gop = try page.element_token_lists.getOrPut(page.arena, .{ .element = self, .attribute = attribute });
+    const gop = try page.group.element_token_lists.getOrPut(page.arena, .{ .element = self, .attribute = attribute });
     if (!gop.found_existing) {
         gop.value_ptr.* = try frame._factory.create(collections.DOMTokenList{
             ._element = self,
@@ -1221,7 +1225,7 @@ pub fn getTokenList(self: *Element, comptime attribute: TokenListAttribute, fram
 
 pub fn getDataset(self: *Element, frame: *Frame) !*DOMStringMap {
     const page = frame.page;
-    const gop = try page.element_datasets.getOrPut(page.arena, self);
+    const gop = try page.group.element_datasets.getOrPut(page.arena, self);
     if (!gop.found_existing) {
         gop.value_ptr.* = try frame._factory.create(DOMStringMap{
             ._element = self,
@@ -1257,15 +1261,24 @@ pub fn isSvgLink(self: *Element) bool {
 // plaintext-only states, false for false, null for inherit (no attribute,
 // or an invalid value). The attribute only applies to HTML elements.
 pub fn contentEditableState(self: *Element) ?bool {
+    return (self.declaredEditability() orelse return null) != .disabled;
+}
+
+const Editability = enum { rich, plain, disabled };
+
+fn declaredEditability(self: *Element) ?Editability {
     if (self.is(Html) == null) {
         return null;
     }
     const value = self.getAttributeInterned("contenteditable") orelse return null;
-    if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "true") or std.ascii.eqlIgnoreCase(value, "plaintext-only")) {
-        return true;
+    if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "true")) {
+        return .rich;
+    }
+    if (std.ascii.eqlIgnoreCase(value, "plaintext-only")) {
+        return .plain;
     }
     if (std.ascii.eqlIgnoreCase(value, "false")) {
-        return false;
+        return .disabled;
     }
     return null;
 }
@@ -1291,11 +1304,20 @@ pub fn isEditingHost(self: *Element) bool {
 // An editing host or a descendant of one: the nearest contenteditable
 // attribute in a true or false state decides, then the document's designMode.
 pub fn isEditable(self: *Element) bool {
+    return self.inheritsEditability(false);
+}
+
+// Editable, and not in a plaintext-only host: content that can hold formatting.
+pub fn isRichlyEditable(self: *Element) bool {
+    return self.inheritsEditability(true);
+}
+
+fn inheritsEditability(self: *Element, rich_only: bool) bool {
     var node: ?*Node = self.asNode();
     while (node) |n| : (node = n.parentNode()) {
         if (n.is(Element)) |el| {
-            if (el.contentEditableState()) |editable| {
-                return editable;
+            if (el.declaredEditability()) |state| {
+                return state == .rich or (!rich_only and state == .plain);
             }
         } else if (n.is(Node.Document)) |document| {
             return document._design_mode;
@@ -1442,7 +1464,7 @@ fn blurFocusedArea(old: *Element, related: ?*EventTarget, frame: *Frame) !?*Even
     var el_related = related;
     while (el.is(Html.IFrame)) |iframe| {
         const window = iframe._window orelse break;
-        const child = window._frame;
+        const child = window._frame.get() orelse break;
         const inner = child.document._active_element orelse return null;
         child.document.setActiveElement(null, child);
         el = inner;
@@ -1582,8 +1604,9 @@ pub fn getAnimations(_: *const Element) []*Animation {
     return &.{};
 }
 
-pub fn animate(_: *Element, _: ?js.Object, _: ?js.Object, frame: *Frame) !*Animation {
-    const animation = try Animation.init(frame);
+pub fn animate(self: *Element, _: ?js.Object, _: ?js.Object, frame: *Frame) !*Animation {
+    const timeline = try self.asNode().getDocument(frame).getTimeline(frame);
+    const animation = try Animation.init(timeline, frame);
     try animation.play(frame);
     return animation;
 }
@@ -1593,7 +1616,7 @@ pub fn closest(self: *Element, input: []const u8, frame: *Frame) !?*Element {
         return error.SyntaxError;
     }
 
-    const selector = try Selector.cachedParse(frame._session.browser, input);
+    const selector = Selector.cachedParse(frame._session.browser, input) catch |err| return Selector.mapErrorToDOM(err);
 
     var current: ?*Element = self;
     while (current) |el| {
@@ -1645,6 +1668,7 @@ pub fn checkVisibility(self: *Element, opts_: ?CheckVisibilityOpts, frame: *Fram
     const opts = opts_ orelse CheckVisibilityOpts{};
     const owner = self.ownerFrame(frame) orelse return false;
     return !owner._style_manager.isHidden(self, .{
+        .check_skipped = true,
         .check_opacity = opts.checkOpacity or opts.opacityProperty,
         .check_visibility = opts.visibilityProperty or opts.checkVisibilityCSS,
     });
@@ -1664,27 +1688,34 @@ pub const Axis = enum {
 pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.State {
     const tag = self.getTag();
     const root = self.isRootContainer();
+    const replaced = tag == .img or tag == .iframe or tag == .canvas or tag == .video;
 
     if (self.ownerFrame(frame)) |owner| {
         const style_manager = &owner._style_manager;
         // Roots take only an inline size: a sheet's `height: 100vh` on body
         // would shrink the box every synthetic position must fit in.
+        // A presentational width or height attribute is a declaration.
         const size = if (root) style_manager.inlineSize(self, axis) else style_manager.declaredSize(self, axis);
         if (size) |v| {
             return .{ .value = v, .explicit = true };
+        }
+        if (replaced and style_manager.takesNaturalSize(self, axis) == false) {
+            return .{ .value = 5.0 };
         }
     }
 
     // Root containers span the document, see Document.extent.
     if (root) {
+        const doc = self.asNode().ownerDocument(frame) orelse return .{ .value = 0.0 };
         return .{ .value = switch (axis) {
-            .width => 1920.0,
-            .height => if (self.asNode().ownerDocument(frame)) |doc| doc.extent().height else 0.0,
+            .width => @floatFromInt(frame.page.getViewport().width),
+            .height => if (tag == .body) doc.bodyHeight(self) else doc.extent().height,
         } };
     }
 
-    // Presentational attributes lose to CSS sizes.
-    if (tag == .img or tag == .iframe) {
+    // The natural size, for when CSS overrides the attributes (`width:
+    // auto`). A canvas' are its own; an image's stand in, none is decoded.
+    if (tag == .img or tag == .canvas) {
         if (self.getAttributeSafe(comptime .wrap(@tagName(axis)))) |attr| {
             if (std.fmt.parseFloat(f64, attr)) |parsed| {
                 return .{ .value = parsed, .explicit = true };
@@ -1692,15 +1723,38 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
         }
     }
 
-    // An iframe without a size is 300x150, like any replaced element without
-    // an intrinsic size. Its content is hit-tested inside this box.
-    if (tag == .iframe) {
+    // Replaced elements without an intrinsic size are 300x150. An iframe's
+    // content is hit-tested inside this box.
+    if (tag == .iframe or tag == .canvas or tag == .video) {
         return .{ .value = switch (axis) {
             .width => 300.0,
             .height => 150.0,
         }, .explicit = true };
     }
 
+    // An empty box, which a size-contained one is whatever it holds
+    if (self.ownerFrame(frame)) |owner| {
+        const style_manager = &owner._style_manager;
+        const kind = style_manager.sizeContainment(self);
+        if (kind == .size or (axis == .width and kind == .inline_size)) {
+            return .{ .value = 0 };
+        }
+
+        // some controls have a natural size
+        // Check the type, not the tag: an <input> inside <svg> has tag .input.
+        const natural = if (self.is(Html.Input)) |input| blk: {
+            if (input.widgetSize(axis)) |size| {
+                return .{ .value = size };
+            }
+            break :blk input.naturalSize(axis, style_manager.computedFontSize(self));
+        } else if (self.is(Html.TextArea)) |textarea|
+            textarea.naturalSize(axis, style_manager.computedFontSize(self))
+        else
+            null;
+        if (natural) |size| {
+            return .{ .value = size + style_manager.boxEdges(self, axis).padding.px };
+        }
+    }
     return .{ .value = 5.0 };
 }
 
@@ -1771,6 +1825,13 @@ pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     };
 }
 
+// The used width or height, as getComputedStyle reports it: the content box's
+// unless box-sizing says otherwise. Caller must have made sure self is visible.
+pub fn computedAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
+    const owner = self.ownerFrame(frame) orelse return self.getElementAxis(frame, axis).value;
+    return layout.declaredBoxSize(self, axis, owner);
+}
+
 /// The box's top-left in document coordinates, as every API reporting it
 /// reads it (one sum, so they agree to the bit).
 fn documentOrigin(self: *Element, frame: *Frame) layout.Origin {
@@ -1778,8 +1839,11 @@ fn documentOrigin(self: *Element, frame: *Frame) layout.Origin {
     return layout.boxOrigin(self, owner, frame);
 }
 
-pub fn getBoundingClientRect(self: *Element, frame: *Frame) !*DOMRect {
-    return DOMRect.create(self.boundingClientRectValues(frame), frame._factory);
+/// Where the box is shown, in document coordinates: documentOrigin moved by
+/// the scroll containers it's in. offsetTop and offsetLeft don't move.
+fn shownOrigin(self: *Element, frame: *Frame) layout.Origin {
+    const owner = self.ownerFrame(frame) orelse return .{};
+    return layout.boxOrigin(self, owner, frame).minus(layout.scrollShift(self, owner));
 }
 
 // Plain rect values, no JS-backed allocation: the internal fast path shared by
@@ -1807,20 +1871,11 @@ pub fn boundingClientRectValuesForVisible(self: *Element, frame: *Frame) DOMRect
 // position by the owning window's scroll position.
 pub fn clientOrigin(self: *Element, frame: *Frame) struct { x: f64, y: f64 } {
     const window = (self.ownerFrame(frame) orelse frame).window;
-    const origin = self.documentOrigin(frame);
+    const origin = self.shownOrigin(frame);
     return .{
         .x = origin.x - @as(f64, @floatFromInt(window.getScrollX())),
         .y = origin.y - @as(f64, @floatFromInt(window.getScrollY())),
     };
-}
-
-pub fn getClientRects(self: *Element, frame: *Frame) ![]*DOMRect {
-    if (!self.isVisible(frame)) {
-        return &.{};
-    }
-    const rects = try frame.local_arena.alloc(*DOMRect, 1);
-    rects[0] = try DOMRect.create(self.boundingClientRectValuesForVisible(frame), frame._factory);
-    return rects;
 }
 
 // Scroll events fire in the element's own frame — not the caller's, which
@@ -1829,7 +1884,7 @@ pub fn getClientRects(self: *Element, frame: *Frame) ![]*DOMRect {
 // fired events and the document comparison stay in the element's frame.
 pub fn getScrollTop(self: *Element, frame: *Frame) u32 {
     const owner = self.ownerFrame(frame) orelse return 0;
-    const pos = owner.page.element_scroll_positions.get(self) orelse return 0;
+    const pos = owner.page_group.element_scroll_positions.get(self) orelse return 0;
     return pos.y;
 }
 
@@ -1839,7 +1894,7 @@ pub fn setScrollTop(self: *Element, value: i32, frame: *Frame) !void {
 
 pub fn getScrollLeft(self: *Element, frame: *Frame) u32 {
     const owner = self.ownerFrame(frame) orelse return 0;
-    const pos = owner.page.element_scroll_positions.get(self) orelse return 0;
+    const pos = owner.page_group.element_scroll_positions.get(self) orelse return 0;
     return pos.x;
 }
 
@@ -2027,11 +2082,18 @@ pub fn getClientLeft(_: *Element) f64 {
 // translateX is commonly used to shift elements around, e.g. in a carousel to
 // shift things around. So we honor any transform: translateX inline styles.
 pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
+    return self.horizontalPositionIn(null, frame);
+}
+
+// From `ancestor`'s left edge, reading nothing at or above it (see
+// layout.Flow.containingOf)
+pub fn horizontalPositionIn(self: *Element, ancestor: ?*Element, frame: *Frame) f64 {
     var x: f64 = 0.0;
     var current = self.asNode();
     const owner = self.ownerFrame(frame) orelse return 0;
+    const stop: ?*Node = if (ancestor) |a| a.asNode() else null;
 
-    while (true) {
+    while (current != stop) {
         if (current.is(Element)) |el| {
             x += el.translateX(frame);
             // Placed against its containing block, not its line (see
@@ -2041,13 +2103,20 @@ pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
                 current = (anchor.base orelse return x).asNode();
                 continue;
             }
-            x += layout.relativeShift(el, .horizontal, owner);
+            x += layout.relativeShift(el, .horizontal, owner) + layout.marginOn(el, .left, owner);
         }
         const parent = current.flatParent(frame) orelse return x;
         if (current.is(Element)) |el| {
+            if (parent.is(Element)) |parent_el| {
+                x += layout.contentStart(parent_el, .width, owner);
+            }
             const alongside = owner._style_manager.alongside(el);
             if (alongside == .grid) {
                 x += layout.gridItemLeft(el, parent.as(Element), owner);
+            } else if (alongside == .float) {
+                if (parent.is(Element)) |parent_el| {
+                    x += layout.floatLeft(el, parent_el, owner);
+                }
             } else if (LineCursor.Mode.from(alongside)) |mode| {
                 if (el == self) {
                     // Its own line is the one a caller reads child after
@@ -2061,6 +2130,7 @@ pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
         }
         current = parent;
     }
+    return x;
 }
 
 /// An inline style's transform: translateX
@@ -2077,9 +2147,19 @@ pub const LineCursor = struct {
     next: ?*Node,
     frame: *Frame,
     x: f64 = 0,
-    // Text before the box on its line, unwrapped. A row's text is an item of
-    // its own we don't place.
+    // Text before the box, unwrapped: on its line, or in a row the
+    // anonymous item a run of it makes.
     text: ?layout.LineText(.full) = null,
+    // Whether the parent's white-space keeps newlines (see layout.ForcedLines)
+    keeps_newlines: ?bool = null,
+    // A flex row's free space, read at the first offset; null for none
+    space: ??layout.RowSpace = null,
+    // A row's gap between its items, read at the first offsetOf
+    gap: ?f64 = null,
+    // In a row: the items before `next`, and, with space to place, their
+    // auto margins
+    items: f64 = 0,
+    autos: f64 = 0,
 
     pub const Mode = enum {
         // a flex row's item, a table cell: beside every sibling before it
@@ -2088,22 +2168,21 @@ pub const LineCursor = struct {
         line,
 
         /// Null for a block-level box, on a line of its own at its parent's
-        /// left edge, and for a grid item, which its grid places.
+        /// left edge, and for a grid item or a float, which their parent's
+        /// layout places.
         pub fn from(alongside: StyleManager.Alongside) ?Mode {
             return switch (alongside) {
                 .row => .row,
                 .line => .line,
-                .block, .grid => null,
+                .block, .grid, .float => null,
             };
         }
     };
 
     pub fn init(parent: *Node, mode: Mode, frame: *Frame) LineCursor {
         var self: LineCursor = .{ .mode = mode, .next = parent.flatFirstChild(frame), .frame = frame };
-        if (mode == .line) {
-            if (parent.is(Element)) |p| {
-                self.text = .{ .parent = p };
-            }
+        if (parent.is(Element)) |p| {
+            self.text = .{ .parent = p };
         }
         return self;
     }
@@ -2120,7 +2199,7 @@ pub const LineCursor = struct {
         }
         var cursor: LineCursor = .init(parent, mode, frame);
         const x = cursor.offsetOf(node, owner);
-        style_manager.setLineResume(parent, cursor);
+        style_manager.setLineResume(parent, &cursor);
         return x;
     }
 
@@ -2142,12 +2221,41 @@ pub const LineCursor = struct {
     /// `node` is a child of the parent, at or after the last one asked for.
     pub fn offsetOf(self: *LineCursor, node: *Node, owner: *Frame) f64 {
         const style_manager = &owner._style_manager;
+        if (self.mode == .row) {
+            if (self.text) |t| {
+                if (style_manager.flexWraps(t.parent)) {
+                    if (node.is(Element)) |el| {
+                        if (layout.wrappedLeft(el, t.parent, owner)) |x| {
+                            return x;
+                        }
+                    }
+                }
+            }
+        }
+        const space: ?layout.RowSpace = self.space orelse blk: {
+            const space = if (self.mode == .row and self.text != null) layout.rowSpace(self.text.?.parent, owner) else null;
+            self.space = space;
+            break :blk space;
+        };
+        if (self.mode == .row and self.gap == null) {
+            self.gap = if (self.text) |t| style_manager.gap(t.parent, .width) else 0;
+        }
         while (self.next) |s| : (self.next = s.flatNextSibling(self.frame)) {
             if (s == node) break;
             const sibling = s.is(Element) orelse {
                 if (self.text) |*t| {
                     if (s.is(Node.CData.Text)) |data| {
-                        t.add(data.ownData(), owner);
+                        // A row's text is one item, whatever its newlines
+                        var lines: layout.ForcedLines = if (self.mode == .line) .init(data.ownData(), t.parent, &self.keeps_newlines, owner) else .whole(data.ownData());
+                        var first = true;
+                        while (lines.next()) |segment| : (first = false) {
+                            if (first == false) {
+                                // A preserved newline ends the line
+                                self.x = 0;
+                                _ = t.end();
+                            }
+                            t.add(segment, owner);
+                        }
                     }
                 }
                 continue;
@@ -2162,14 +2270,70 @@ pub const LineCursor = struct {
                     }
                     continue;
                 },
+                .float => if (self.mode == .line) {
+                    // The line starts right of a left float. Where the float
+                    // went isn't checked: it may sit beside another line.
+                    if (style_manager.floatPlacement(sibling).side == .left) {
+                        self.x += layout.boxWidth(sibling, owner) + layout.inlineMargins(sibling, owner);
+                    }
+                    continue;
+                },
                 .line => {},
             }
             if (comptime lp.IS_TEST) {
                 style_manager.line_steps += 1;
             }
-            self.x += layout.boxWidth(sibling, owner);
+            const width = layout.boxWidth(sibling, owner);
+            if (self.mode == .row) {
+                // The text since the last item is an item of its own
+                self.addTextItem();
+                if (space != null and space.?.auto != 0) {
+                    self.autos += @floatFromInt(style_manager.autoMargins(sibling));
+                }
+                if (width == 0 and style_manager.widthSizing(sibling) == .contents) {
+                    // No box, but its children are the row's items
+                    self.addItem(layout.contentsItemWidth(sibling, owner));
+                } else {
+                    self.addItem(width + layout.inlineMargins(sibling, owner));
+                }
+                continue;
+            }
+            self.x += width + layout.inlineMargins(sibling, owner);
+        }
+        if (self.mode == .row) {
+            self.addTextItem();
+            // The node goes a gap after the item before it
+            const x = if (self.items > 0) self.x + self.gap.? else self.x;
+            const placed = space orelse return x;
+            var autos = self.autos;
+            if (placed.auto != 0) {
+                if (node.is(Element)) |el| {
+                    const left = style_manager.margin(el, .left) == .auto and style_manager.takesMargins(el);
+                    autos += @floatFromInt(@intFromBool(left));
+                }
+            }
+            return x + placed.lead + placed.between * self.items + placed.auto * autos;
         }
         return self.x + if (self.text) |*t| t.widthBefore() else 0;
+    }
+
+    // A row's next item, a gap after the one before it
+    fn addItem(self: *LineCursor, width: f64) void {
+        if (self.items > 0) {
+            self.x += self.gap.?;
+        }
+        self.x += width;
+        self.items += 1;
+    }
+
+    // The text since the last item is an item of its own. Snapped to
+    // Chrome's 1/64px layout unit, like an element item; it's never shrunk.
+    fn addTextItem(self: *LineCursor) void {
+        const t = &(self.text orelse return);
+        const width = layout.snapWidth(t.end());
+        if (width > 0) {
+            self.addItem(width);
+        }
     }
 };
 
@@ -2189,12 +2353,22 @@ pub fn clone(self: *Element, deep: bool, document: *const Node.Document, frame: 
     const tag_name = self.getTagNameDump();
     const node = try Frame.node_factory.createElementNS(document, self._namespace, tag_name, &self._attributes);
 
+    // The clone takes our is value, which `new MyButton()` holds without an
+    // `is` attribute. TODO: one that disagrees with our `is` attribute should
+    // win over it too.
+    if (frame.getCustomizedBuiltInDefinition(self)) |definition| {
+        const cloned = node.as(Element);
+        if (document._frame != null and !cloned._flags.builtin_undefined and !cloned._flags.customized_builtin) {
+            try Element.Html.Custom.initBuiltInWithIs(cloned, definition.name, frame);
+        }
+    }
+
     // A namespace outside the built-in set lives in a side table; the clone
     // must report the same namespaceURI.
     if (self._namespace == .unknown) {
-        const page = document._page;
-        if (page.element_namespace_uris.get(self)) |uri| {
-            try page.element_namespace_uris.put(page.arena, node.as(Element), uri);
+        const group = document._page_group;
+        if (group.element_namespace_uris.get(self)) |uri| {
+            try group.element_namespace_uris.put(group.arena, node.as(Element), uri);
         }
     }
 
@@ -2228,26 +2402,124 @@ pub fn clone(self: *Element, deep: bool, document: *const Node.Document, frame: 
 }
 
 pub fn scrollIntoViewIfNeeded(self: *Element, center_if_needed: ?bool, frame: *Frame) void {
-    _ = center_if_needed;
-    const y = self.documentOrigin(frame).y;
-    const scroll_y: f64 = @floatFromInt(frame.window.getScrollY());
-    const viewport_height: f64 = @floatFromInt(frame.window.getInnerHeight(frame));
-    if (y >= scroll_y and y < scroll_y + viewport_height) {
-        return;
+    // CDP's DOM.scrollIntoViewIfNeeded too: what a driver runs before a click
+    const alignment: ScrollAlign = if (center_if_needed orelse true) .center_if_needed else .nearest;
+    self.revealInScrollContainers(alignment, alignment, frame);
+    const delta = self.windowDelta(alignment, frame);
+    if (delta != 0) {
+        const window = frame.window;
+        window.scrollTo(.{ .x = 0 }, @intFromFloat(@max(0, @as(f64, @floatFromInt(window.getScrollY())) + delta)), frame) catch {};
     }
-    self.scrollIntoView(null, frame);
 }
 
-const ScrollIntoViewOpts = union {
+const ScrollIntoViewOpts = union(enum) {
     align_to_top: bool,
-    obj: js.Object,
+    opts: Opts,
+
+    const Opts = struct {
+        behavior: []const u8 = "",
+        block: []const u8 = "start",
+        @"inline": []const u8 = "nearest",
+    };
+};
+
+// ScrollLogicalPosition, and scrollIntoViewIfNeeded's centering
+const ScrollAlign = enum {
+    start,
+    center,
+    end,
+    nearest,
+    // Nothing when it's all shown, the nearest edge when part of it is,
+    // centered when none is
+    center_if_needed,
+
+    fn parse(value: []const u8, default: ScrollAlign) ScrollAlign {
+        const Logical = enum { start, center, end, nearest };
+        return switch (std.meta.stringToEnum(Logical, value) orelse return default) {
+            inline else => |logical| @field(ScrollAlign, @tagName(logical)),
+        };
+    }
+
+    // How far to scroll a scrollport at `port_start` of `port_size` so a box
+    // of `size` at `start` sits where this alignment puts it. `nearest`
+    // scrolls the least that shows it, whole pixels away from the edge.
+    fn delta(self: ScrollAlign, start: f64, size: f64, port_start: f64, port_size: f64) f64 {
+        return switch (self) {
+            .start => @round(start - port_start),
+            .end => @round(start + size - (port_start + port_size)),
+            .center => @round(start + size / 2 - (port_start + port_size / 2)),
+            .nearest => blk: {
+                if (start < port_start or size > port_size) {
+                    break :blk @floor(start - port_start);
+                }
+                const overflow = start + size - (port_start + port_size);
+                break :blk if (overflow > 0) @ceil(overflow) else 0;
+            },
+            .center_if_needed => blk: {
+                const end = start + size;
+                const port_end = port_start + port_size;
+                if (start >= port_start and end <= port_end) {
+                    break :blk 0;
+                }
+                if (end <= port_start or start >= port_end) {
+                    break :blk ScrollAlign.center.delta(start, size, port_start, port_size);
+                }
+                break :blk ScrollAlign.nearest.delta(start, size, port_start, port_size);
+            },
+        };
+    }
 };
 pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) void {
-    _ = opts;
-    // Scroll the window so the element's top is brought into the viewport.
-    // Same top as getBoundingClientRect.
-    const y = self.documentOrigin(frame).y;
-    frame.window.scrollTo(.{ .x = 0 }, @trunc(@max(0, y)), frame) catch {};
+    var block: ScrollAlign = .start;
+    var inline_align: ScrollAlign = .nearest;
+    if (opts) |o| switch (o) {
+        .align_to_top => |top| block = if (top) .start else .end,
+        .opts => |d| {
+            block = .parse(d.block, .start);
+            inline_align = .parse(d.@"inline", .nearest);
+        },
+    };
+    self.revealInScrollContainers(block, inline_align, frame);
+    const window = frame.window;
+    const delta = self.windowDelta(block, frame);
+    window.scrollTo(.{ .x = 0 }, @intFromFloat(@max(0, @as(f64, @floatFromInt(window.getScrollY())) + delta)), frame) catch {};
+}
+
+// How far the window scrolls, vertically, to show the element as `block`
+// aligns it, once its scroll containers have (revealInScrollContainers)
+fn windowDelta(self: *Element, block: ScrollAlign, frame: *Frame) f64 {
+    const window = frame.window;
+    const y = self.shownOrigin(frame).y;
+    return block.delta(y, self.boxAxis(frame, .height), @floatFromInt(window.getScrollY()), @floatFromInt(window.getInnerHeight(frame)));
+}
+
+// Each scroll container that moves the element, nearest first, scrolls so
+// the element's box sits in its own as `block` and `inline` align it.
+fn revealInScrollContainers(self: *Element, block: ScrollAlign, inline_align: ScrollAlign, frame: *Frame) void {
+    const owner = self.ownerFrame(frame) orelse return;
+    const style_manager = &owner._style_manager;
+    var el = self;
+    // The boxes whose scroll moves it, as layout.scrollShift walks them
+    while (layout.placingBox(el, style_manager.position(el), owner)) |container| {
+        el = container;
+        if (container.isRootContainer()) {
+            return;
+        }
+        if (style_manager.isScrollContainer(container) == false or style_manager.hasDisplayContents(container)) {
+            continue;
+        }
+        // Read again after each scroll: the one below moved the element
+        const target = self.shownOrigin(frame);
+        const box = container.shownOrigin(frame);
+        const left = inline_align.delta(target.x, self.boxAxis(frame, .width), box.x, container.clientAxis(frame, .width));
+        const top = block.delta(target.y, self.boxAxis(frame, .height), box.y, container.clientAxis(frame, .height));
+        if (left != 0 or top != 0) {
+            _ = container.writeScroll(.{ .by = .{
+                .left = if (left != 0) @intFromFloat(left) else null,
+                .top = if (top != 0) @intFromFloat(top) else null,
+            } }, frame) catch {};
+        }
+    }
 }
 
 // The scrollTo/scrollBy argument shape shared with Window: positional (x, y)
@@ -2317,7 +2589,7 @@ const ScrollWrite = union(enum) {
 /// that lands where the offsets already are doesn't even take a map entry.
 fn writeScroll(self: *Element, write: ScrollWrite, frame: *Frame) !bool {
     const owner = self.ownerFrame(frame) orelse return false;
-    const current: ScrollPosition = owner.page.element_scroll_positions.get(self) orelse .{};
+    const current: ScrollPosition = owner.page_group.element_scroll_positions.get(self) orelse .{};
 
     var x = current.x;
     var y = current.y;
@@ -2331,12 +2603,14 @@ fn writeScroll(self: *Element, write: ScrollWrite, frame: *Frame) !bool {
         return false;
     }
 
-    const gop = try owner.page.element_scroll_positions.getOrPut(owner.page.arena, self);
+    const gop = try owner.page_group.element_scroll_positions.getOrPut(owner.page.arena, self);
     if (!gop.found_existing) {
         gop.value_ptr.* = .{};
     }
     gop.value_ptr.x = x;
     gop.value_ptr.y = y;
+    owner._style_manager.elementScrolled();
+    Frame.observers.intersectionScrolled(owner);
     try self.scheduleScrollEvents(gop.value_ptr, owner);
     return true;
 }
@@ -2395,7 +2669,7 @@ const ScrollEventTask = struct {
 
     fn cancelled(ptr: *anyopaque) void {
         const self: *ScrollEventTask = @ptrCast(@alignCast(ptr));
-        if (self.frame.page.element_scroll_positions.getPtr(self.element)) |pos| {
+        if (self.frame.page_group.element_scroll_positions.getPtr(self.element)) |pos| {
             pos.state = .done;
         }
         self.frame._factory.destroy(self);
@@ -2404,7 +2678,7 @@ const ScrollEventTask = struct {
     fn run(ptr: *anyopaque) anyerror!?u32 {
         const self: *ScrollEventTask = @ptrCast(@alignCast(ptr));
         const f = self.frame;
-        const pos = f.page.element_scroll_positions.getPtr(self.element) orelse {
+        const pos = f.page_group.element_scroll_positions.getPtr(self.element) orelse {
             f._factory.destroy(self);
             return null;
         };
@@ -2503,6 +2777,18 @@ pub fn getTag(self: *const Element) Tag {
         },
         .svg => self.subtype(Svg).getTag(),
     };
+}
+
+pub fn setPointerCapture(self: *Element, pointer_id: i32, frame: *Frame) !void {
+    return user_input.setPointerCapture(self, pointer_id, frame);
+}
+
+pub fn releasePointerCapture(self: *Element, pointer_id: i32, frame: *Frame) !void {
+    return user_input.releasePointerCapture(self, pointer_id, frame);
+}
+
+pub fn hasPointerCapture(self: *Element, pointer_id: i32, frame: *Frame) bool {
+    return user_input.hasPointerCapture(self, pointer_id, frame);
 }
 
 pub fn ownerFrame(self: *const Element, frame: *const Frame) ?*Frame {
@@ -2961,13 +3247,29 @@ pub const JsApi = struct {
     pub const offsetWidth = bridge.accessor(Element.getOffsetWidth, null, .{});
     pub const offsetHeight = bridge.accessor(Element.getOffsetHeight, null, .{});
     pub const offsetParent = bridge.accessor(Element.getOffsetParent, null, .{});
-    pub const getClientRects = bridge.function(Element.getClientRects, .{});
-    pub const getBoundingClientRect = bridge.function(Element.getBoundingClientRect, .{});
+    pub const getClientRects = bridge.function(struct {
+        fn wrap(self: *Element, frame: *Frame) ![]js.NoIdentity(DOMRect) {
+            if (!self.isVisible(frame)) {
+                return &.{};
+            }
+            const rects = try frame.local_arena.alloc(js.NoIdentity(DOMRect), 1);
+            rects[0] = .wrap(try DOMRect.create(self.boundingClientRectValuesForVisible(frame), frame._factory));
+            return rects;
+        }
+    }.wrap, .{});
+    pub const getBoundingClientRect = bridge.function(struct {
+        fn wrap(self: *Element, frame: *Frame) !js.NoIdentity(DOMRect) {
+            return .wrap(try DOMRect.create(self.boundingClientRectValues(frame), frame._factory));
+        }
+    }.wrap, .{});
     pub const getElementsByTagName = bridge.function(Element.getElementsByTagName, .{});
     pub const getElementsByTagNameNS = bridge.function(Element.getElementsByTagNameNS, .{});
     pub const getElementsByClassName = bridge.function(Element.getElementsByClassName, .{});
-    pub const children = bridge.accessor(Element.getChildren, null, .{});
+    pub const children = bridge.accessor(Element.getChildren, null, .{ .cache = .{ .private = "children" } });
     pub const focus = bridge.function(Element.focus, .{});
+    pub const setPointerCapture = bridge.function(Element.setPointerCapture, .{});
+    pub const releasePointerCapture = bridge.function(Element.releasePointerCapture, .{});
+    pub const hasPointerCapture = bridge.function(Element.hasPointerCapture, .{});
     pub const blur = bridge.function(Element.blur, .{});
     pub const scrollIntoView = bridge.function(Element.scrollIntoView, .{});
     pub const scrollIntoViewIfNeeded = bridge.function(Element.scrollIntoViewIfNeeded, .{});

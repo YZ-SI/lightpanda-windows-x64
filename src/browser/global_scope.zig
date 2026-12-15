@@ -109,11 +109,21 @@ pub const GlobalScope = union(enum) {
     }
 
     // HTML "report an exception": fires the global's "error" event (and its
-    // onerror handler) for an exception no script caught.
+    // onerror handler) for an exception no script caught. Without a throw
+    // site, the location comes from the value (see Window.reportError).
     pub fn reportError(self: GlobalScope, err: JS.Value) !void {
         return switch (self) {
             .frame => |frame| frame.window.reportError(err, frame),
             .worker => |worker| worker.reportError(err),
+        };
+    }
+
+    // Like reportError, with the message captured where the exception was
+    // thrown (see JS.TryCatch.thrown).
+    pub fn reportException(self: GlobalScope, thrown: JS.Thrown) !void {
+        return switch (self) {
+            .frame => |frame| frame.window.reportException(thrown, frame),
+            .worker => |worker| worker.reportException(thrown),
         };
     }
 
@@ -127,7 +137,7 @@ pub const GlobalScope = union(enum) {
     pub fn referrerPolicy(self: GlobalScope) referrer.Policy {
         return switch (self) {
             .frame => |frame| frame.referrer_policy,
-            .worker => |worker| worker._frame.referrer_policy,
+            .worker => |worker| if (worker._frame.get()) |frame| frame.referrer_policy else .default,
         };
     }
 
@@ -203,7 +213,7 @@ pub const GlobalScope = union(enum) {
     // The Page-level blob: URL store, shared by every global on the page.
     pub fn blobUrls(self: GlobalScope) *const Blob.UrlMap {
         return switch (self) {
-            inline else => |g| &g.page.blob_urls,
+            inline else => |g| &g.page.group.blob_urls,
         };
     }
 
@@ -236,16 +246,20 @@ pub const GlobalScope = union(enum) {
                 .loader_id = frame._loader_id,
                 .log_page = &frame.page.log_context,
             },
-            .worker => |worker| .{
-                .scope = self,
-                .url = null,
-                .parent = &worker._frame._http_owner,
-                .frame_id = worker._frame_id,
-                .document_frame_id = worker._frame._frame_id,
-                .root_frame_id = worker.page.frame._frame_id,
-                .loader_id = worker._loader_id,
-                .log_page = &worker.page.log_context,
-                .block_all = worker._frame._http_owner.block_all,
+            .worker => |worker| blk: {
+                // For WorkerGlobalScope.init, which the creating frame calls.
+                const creator = worker._frame.get().?;
+                break :blk .{
+                    .scope = self,
+                    .url = null,
+                    .parent = &creator._http_owner,
+                    .frame_id = worker._frame_id,
+                    .document_frame_id = worker._document_frame_id,
+                    .root_frame_id = worker.page.frame._frame_id,
+                    .loader_id = worker._loader_id,
+                    .log_page = &worker.page.log_context,
+                    .block_all = creator._http_owner.block_all,
+                };
             },
         };
     }

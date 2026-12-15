@@ -1,6 +1,6 @@
 # Windows x64 community build
 
-This port starts from Lightpanda [1.0.5][release]. The exact source and dependency revisions are listed in [upstream.json](upstream.json). Lightpanda and its Windows changes use AGPL-3.0-only. The Windows V8 build adaptations draw on [browser PR #3753][browser-pr] and [zig-v8-fork PR #219][v8-pr].
+This port starts from Lightpanda [1.0.9][release]. The exact source and dependency revisions are listed in [upstream.json](upstream.json). Lightpanda and its Windows changes use AGPL-3.0-only. The Windows V8 build adaptations draw on [browser PR #3753][browser-pr] and [zig-v8-fork PR #219][v8-pr].
 
 ## Build locally
 
@@ -10,7 +10,7 @@ This port starts from Lightpanda [1.0.5][release]. The exact source and dependen
 
 ```powershell
 .\win-port\build-v8.ps1 -V8Source $v8 -ZigV8Source $zigV8 -DepotTools $depot -Gn $gnExe -Ninja $ninjaExe -Jobs 12 -Sync
-.\win-port\build.ps1 -V8Archive "$v8/out/lp-win-x64/obj/zig/c_v8.lib" -Version '1.0.5+windows'
+.\win-port\build.ps1 -V8Archive "$v8/out/lp-win-x64/obj/zig/c_v8.lib" -Version '1.0.9+windows'
 ```
 
 The browser build writes `zig-out/bin/lightpanda.exe`. It generates a local import-library copy without the conflicting MSVC startup objects. The final executable uses the Windows GNU CRT startup. The installed SDK libraries remain intact. Add `-Snapshot` to generate and embed a snapshot from the same V8 archive. `-RustArchive` can reuse an independently built Windows GNU Rust static library. The GNU Windows link step filters a cached copy of the Rust archive so Zig supplies its own `f128` runtime functions. For direct Zig builds, pass the V8 archive with `-Dprebuilt_v8_path` and the path returned by `prepare-msvc.ps1` with `-Dwindows_import_lib_path`.
@@ -29,6 +29,6 @@ For each new stable release, resolve the official tag to a commit and compare it
 
 The Windows port currently supports x64. `fetch --terminate-ms 5000` sets a five-second hard deadline. At expiry a Win32 timer requests a V8 interrupt to stop running JavaScript, including infinite loops. `--timezone` applies an IANA zone to JavaScript and document timestamps. `serve --unix-socket C:\Temp\lightpanda.sock` requires an absolute path on a local drive, an existing parent directory, and a client that supports Winsock `AF_UNIX`. Most Windows CDP clients can connect over TCP. With the default CA configuration, a missing issuer in the browser's certificate store can be checked using the Windows system trust policy.
 
-[release]: https://github.com/lightpanda-io/browser/releases/tag/1.0.5
+[release]: https://github.com/lightpanda-io/browser/releases/tag/1.0.9
 [browser-pr]: https://github.com/lightpanda-io/browser/pull/3753
 [v8-pr]: https://github.com/lightpanda-io/zig-v8-fork/pull/219

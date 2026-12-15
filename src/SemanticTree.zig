@@ -38,7 +38,7 @@ const Frame = lp.Frame;
 const Self = @This();
 
 dom_node: *Node,
-registry: *NodeRegistry,
+registry: Registry,
 frame: *Frame, // we never visit iframes, every node we visit is in the same frame as dom_node
 arena: std.mem.Allocator,
 prune: bool,
@@ -47,6 +47,13 @@ max_depth: u32,
 max_bytes: ?u32,
 ids: bool,
 link_urls: bool,
+
+pub const Registry = union(enum) {
+    // ids a client can later resolve back to their node
+    persisted: *NodeRegistry,
+    // one-shot dump that can't be reversed, e.g. --dump semantic_tree
+    ephemeral: *NodeRegistry.Id,
+};
 
 pub const Opts = struct {
     prune: bool = true,
@@ -67,7 +74,7 @@ pub const Opts = struct {
 /// that owns `node`. A node whose document has no frame (DOMParser, XHR, or
 /// a frame that has since navigated away) has no styles or layout to
 /// describe.
-pub fn init(arena: std.mem.Allocator, node: *Node, registry: *NodeRegistry, frame: *Frame, opts: Opts) error{FramelessNode}!Self {
+pub fn init(arena: std.mem.Allocator, node: *Node, registry: Registry, frame: *Frame, opts: Opts) error{FramelessNode}!Self {
     return .{
         .dom_node = node,
         .registry = registry,
@@ -203,7 +210,7 @@ const LineCollector = struct {
         try self.text.writer.splatByteAll(' ', self.depth());
         const line = try self.tree.writeTextLine(&self.text.writer, node, data);
         try self.text.writer.writeByte('\n');
-        try self.append(data, start, .{
+        try self.append(node, data, start, .{
             .hidden = false,
             .contentful = line.contentful,
             .priority = linePriority(node, data, self.focused),
@@ -211,11 +218,11 @@ const LineCollector = struct {
         return line.children;
     }
 
-    pub fn visitPruned(self: *LineCollector, _: *Node, data: *NodeData) !bool {
+    pub fn visitPruned(self: *LineCollector, node: *Node, data: *NodeData) !bool {
         // The walk root always gets a line, so the output has a single top.
         const anchor = (structural_roles.get(data.role) orelse .wrapper) == .anchor;
         if (self.current != null and !anchor) return false;
-        try self.append(data, self.text.written().len, .{ .hidden = true, .contentful = false, .priority = .text });
+        try self.append(node, data, self.text.written().len, .{ .hidden = true, .contentful = false, .priority = .text });
         return true;
     }
 
@@ -229,13 +236,17 @@ const LineCollector = struct {
 
     const Own = struct { hidden: bool, contentful: bool, priority: Priority };
 
-    fn append(self: *LineCollector, data: *const NodeData, start: usize, own: Own) !void {
+    fn append(self: *LineCollector, node: *Node, data: *NodeData, start: usize, own: Own) !void {
         const inherited = if (self.current) |p| self.lines.items[p].critical_subtree else false;
         const role_scope = critical_roles.get(data.role);
         const critical = inherited or role_scope != null;
         const chrome = (if (self.current) |p| self.lines.items[p].chrome_subtree else false) or chrome_roles.has(data.role);
+
+        // delay generating the id / tracking the node in the registry until
+        // we know the node actually gets added.
+        const id = try self.tree.nodeId(node, data);
         try self.lines.append(self.tree.arena, .{
-            .id = data.id,
+            .id = id,
             .start = @intCast(start),
             .end = @intCast(self.text.written().len),
             .depth = self.depth(),
@@ -439,7 +450,7 @@ const OptionData = struct {
 };
 
 const NodeData = struct {
-    id: NodeRegistry.Id,
+    id: ?NodeRegistry.Id = null, // registered on first use
     axn: AXNode,
     role: []const u8,
     name: ?[]const u8,
@@ -447,7 +458,8 @@ const NodeData = struct {
     options: ?[]OptionData = null,
     checked: ?bool = null,
     aria: AXNode.Writer.AriaProperties = .{},
-    xpath: []const u8,
+    // Null in a shadow tree: an XPath can't reach into one.
+    xpath: ?[]const u8,
     interactive: bool,
     disabled: bool,
     tag_name: []const u8,
@@ -475,8 +487,19 @@ const Open = struct {
     invisible: bool, // visibility:hidden, so its text children are too
     controls_only: bool, // Walk.controls from it or an ancestor
     xpath_len: usize,
+    children_xpath: ChildrenXPath,
     // Whether the visitor gets a `leave()` once the children are done.
     opened: bool,
+};
+
+// How an open node's children get their xpath.
+const ChildrenXPath = enum {
+    // Its DOM children, indexed in walk order.
+    counted,
+    // A slot's assigned nodes: the host's light children, indexed among them.
+    slotted,
+    // A shadow tree's nodes.
+    none,
 };
 
 // Slice within WalkContext.names (memory moves as it grows, so we do it
@@ -499,19 +522,27 @@ fn walk(self: @This(), ctx: *WalkContext, visitor: anytype) !void {
         // Everything read from `top` is read before visitNode, which can grow (move) the stack.
         const top = &stack.items[stack.items.len - 1];
         if (top.next_child) |child| {
-            top.next_child = child._next;
+            top.next_child = child.flatNextSibling(self.frame);
 
-            var tag: []const u8 = "text()";
-            if (child.is(Element)) |el| {
-                tag = el.getTagNameLower();
-            }
-            const gop = try ctx.tag_counts.items[stack.items.len - 1].getOrPut(self.arena, tag);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = 0;
-            }
-            gop.value_ptr.* += 1;
+            var index: ?usize = null;
+            if (xpathTag(child)) |tag| switch (top.children_xpath) {
+                .none => {},
+                .counted => {
+                    const gop = try ctx.tag_counts.items[stack.items.len - 1].getOrPut(self.arena, tag);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = 0;
+                    }
+                    gop.value_ptr.* += 1;
+                    index = gop.value_ptr.*;
+                },
+                // The slot's host is the nearest node with an xpath, so the
+                // buffer holds its path.
+                .slotted => if (!child.isInShadowTree()) {
+                    index = lightIndex(child, tag);
+                },
+            };
 
-            try self.visitNode(ctx, &stack, child, top.name, top.invisible, top.controls_only, visitor, gop.value_ptr.*);
+            try self.visitNode(ctx, &stack, child, top.name, top.invisible, top.controls_only, visitor, index);
             continue;
         }
 
@@ -534,7 +565,8 @@ fn visitNode(
     parent_invisible: bool,
     controls_only: bool,
     visitor: anytype,
-    index: usize,
+    // Its xpath index, null when it has no xpath.
+    index: ?usize,
 ) !void {
     const current_depth = stack.items.len;
     if (current_depth > self.max_depth) return;
@@ -550,9 +582,8 @@ fn visitNode(
         if (tag == .datalist or tag == .option or tag == .optgroup) return;
 
         // Not just the element's own display: a slotted element inherits
-        // from its slot, which this light-tree walk never visits. The
-        // cascade applies the UA `[hidden]` fallback, so an author
-        // `display` rule wins over the attribute.
+        // from its slot. The cascade applies the UA `[hidden]` fallback, so
+        // an author `display` rule wins over the attribute.
         switch (self.frame._style_manager.rendering(el)) {
             .none => return,
             .invisible => invisible = true,
@@ -560,6 +591,12 @@ fn visitNode(
         }
     } else if (node.is(CData.Text)) |text_node| {
         if (parent_invisible or controls_only) return;
+        if (node.parentElement()) |parent| {
+            if (self.frame._style_manager.contentSkip(parent) == .contents) {
+                // content-visibility: hidden renders the parent but not its text
+                return;
+            }
+        }
         const text = text_node.ownData();
         if (isAllWhitespace(text)) {
             return;
@@ -568,7 +605,6 @@ fn visitNode(
         return;
     }
 
-    const cdp_node = try self.registry.register(node);
     const axn = AXNode.fromNode(node);
     const role = try axn.getRole();
 
@@ -594,7 +630,7 @@ fn visitNode(
                 options = try extractDataListOptions(list_id, self.frame, self.arena);
             }
         } else if (el.is(Element.Html.TextArea)) |textarea| {
-            value = textarea.getValue();
+            value = try textarea.getValue(self.arena);
         } else if (el.is(Element.Html.Select)) |select| {
             value = select.getValue(self.frame);
             options = try extractSelectOptions(el.asNode(), self.frame, self.arena);
@@ -615,8 +651,11 @@ fn visitNode(
     }
 
     const initial_xpath_len = ctx.xpath_buffer.items.len;
-    try appendXPathSegment(node, ctx.xpath_buffer, self.arena, index);
-    const xpath = ctx.xpath_buffer.items;
+    var xpath: ?[]const u8 = null;
+    if (index) |i| {
+        try appendXPathSegment(node, ctx.xpath_buffer, self.arena, i);
+        xpath = ctx.xpath_buffer.items;
+    }
 
     const has_explicit_label = if (node.is(Element)) |el|
         !isAllWhitespace(el.getAttributeInterned("aria-label") orelse "") or el.getAttributeInterned("title") != null
@@ -683,7 +722,6 @@ fn visitNode(
     var opened = false;
     var children: Walk = .all;
     var data: NodeData = .{
-        .id = cdp_node.id,
         .axn = axn,
         .role = role,
         .name = name,
@@ -712,12 +750,16 @@ fn visitNode(
         try ctx.tag_counts.append(self.arena, .empty);
     }
     try stack.append(self.arena, .{
-        .next_child = if (children != .none) node._first_child else null,
+        // The flat tree, as a reader sees it: a shadow host's shadow tree
+        // (closed roots too) in place of its light children, which show
+        // only through their <slot>.
+        .next_child = if (children != .none) node.flatFirstChild(self.frame) else null,
         .name = name_range,
         .names_len = names_len,
         .invisible = invisible,
         .controls_only = children == .controls or (controls_only and !nameless_control),
         .xpath_len = initial_xpath_len,
+        .children_xpath = childrenXPath(node, index != null, self.frame),
         .opened = opened,
     });
 }
@@ -759,6 +801,35 @@ fn extractDataListOptions(list_id: []const u8, frame: *Frame, arena: std.mem.All
     return null;
 }
 
+fn childrenXPath(node: *Node, has_xpath: bool, frame: *Frame) ChildrenXPath {
+    if (node.is(Element)) |el| {
+        if (el.hostedShadowRoot(frame) != null) return .none;
+        if (el.is(Element.Html.Slot)) |slot| {
+            if (slot._assigned.items.len > 0) return .slotted;
+        }
+    }
+    return if (has_xpath) .counted else .none;
+}
+
+// The node test its xpath segment uses, null for a node it skips.
+fn xpathTag(node: *Node) ?[]const u8 {
+    if (node.is(Element)) |el| return el.getTagNameLower();
+    if (node.is(CData.Text) != null) return "text()";
+    return null;
+}
+
+// Its index among its DOM siblings, for a slotted node, which the walk reaches
+// apart from them.
+fn lightIndex(node: *Node, tag: []const u8) usize {
+    var index: usize = 1;
+    var sibling = node.previousSibling();
+    while (sibling) |s| : (sibling = s.previousSibling()) {
+        const t = xpathTag(s) orelse continue;
+        if (std.mem.eql(u8, t, tag)) index += 1;
+    }
+    return index;
+}
+
 fn appendXPathSegment(node: *Node, buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, index: usize) !void {
     if (node.is(Element)) |el| {
         const tag = el.getTagNameLower();
@@ -775,17 +846,20 @@ const JsonVisitor = struct {
     pub fn visit(self: *JsonVisitor, node: *Node, data: *NodeData) !Walk {
         try self.jw.beginObject();
 
+        const id = try self.tree.nodeId(node, data);
         try self.jw.objectField("nodeId");
-        try self.jw.write(try self.tree.arena.print("{d}", .{data.id}));
+        try self.jw.write(try self.tree.arena.print("{d}", .{id}));
 
         try self.jw.objectField("backendDOMNodeId");
-        try self.jw.write(data.id);
+        try self.jw.write(id);
 
         try self.jw.objectField("nodeName");
         try self.jw.write(data.tag_name);
 
-        try self.jw.objectField("xpath");
-        try self.jw.write(data.xpath);
+        if (data.xpath) |xpath| {
+            try self.jw.objectField("xpath");
+            try self.jw.write(xpath);
+        }
 
         if (node.is(Element)) |el| {
             try self.jw.objectField("nodeType");
@@ -938,6 +1012,23 @@ fn textName(node: *Node, data: *const NodeData) ?[]const u8 {
     return if (trimmed.len > 0) trimmed else null;
 }
 
+fn nodeId(self: Self, node: *Node, data: *NodeData) !NodeRegistry.Id {
+    if (data.id) |id| return id;
+    const id = try self.newId(node);
+    data.id = id;
+    return id;
+}
+
+fn newId(self: Self, node: *Node) !NodeRegistry.Id {
+    switch (self.registry) {
+        .persisted => |registry| return (try registry.register(node)).id,
+        .ephemeral => |last_id| {
+            last_id.* += 1;
+            return last_id.*;
+        },
+    }
+}
+
 fn isTextOnly(data: *const NodeData) bool {
     return isOneOf(data.role, &.{ "StaticText", "none", "generic" });
 }
@@ -959,7 +1050,7 @@ fn writeTextLine(self: Self, writer: *std.Io.Writer, node: *Node, data: *NodeDat
     // first field.
     var sep: []const u8 = "";
     if (self.ids) {
-        try writer.print("{d}", .{data.id});
+        try writer.print("{d}", .{try self.nodeId(node, data)});
         if (data.interactive) {
             try writer.writeAll(if (data.disabled) " [i:disabled]" else " [i]");
         }
@@ -1167,7 +1258,7 @@ pub fn nodeDetails(self: Self) !NodeDetails {
     const node = self.dom_node;
     const frame = self.frame;
 
-    const cdp_node = try self.registry.register(node);
+    const id = try self.newId(node);
     const axn = AXNode.fromNode(node);
     const role = try axn.getRole();
     var labels: Label.LabelByForIndex = .{};
@@ -1209,7 +1300,7 @@ pub fn nodeDetails(self: Self) !NodeDetails {
                 options = try extractDataListOptions(list_id, frame, arena);
             }
         } else if (el.is(Element.Html.TextArea)) |textarea| {
-            value = textarea.getValue();
+            value = try textarea.getValue(arena);
         } else if (el.is(Element.Html.Select)) |select| {
             value = select.getValue(frame);
             options = try extractSelectOptions(el.asNode(), frame, arena);
@@ -1226,7 +1317,7 @@ pub fn nodeDetails(self: Self) !NodeDetails {
     }
 
     return .{
-        .backendNodeId = cdp_node.id,
+        .backendNodeId = id,
         .tag_name = tag_name,
         .role = role,
         .name = name,
@@ -1254,12 +1345,36 @@ test "SemanticTree backendDOMNodeId" {
     defer page.close();
     const frame = page.frame().?;
 
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .prune = false });
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = false });
 
     const json_str = try std.json.Stringify.valueAlloc(testing.allocator, st, .{});
     defer testing.allocator.free(json_str);
 
     try testing.expect(std.mem.find(u8, json_str, "\"backendDOMNodeId\":") != null);
+}
+
+test "SemanticTree: ephemeral ids count the printed nodes" {
+    var registry: NodeRegistry = .init(testing.allocator);
+    defer registry.deinit();
+
+    var page = try testing.pageTest("cdp/registry1.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    const root = frame.window._document.asNode();
+
+    // Both register on print, so a fresh registry hands out the same ids.
+    var want: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const persisted: Self = try .init(testing.arena_allocator, root, .{ .persisted = &registry }, frame, .{});
+    try persisted.textStringify(&want.writer);
+
+    var last_id: NodeRegistry.Id = 0;
+    var got: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const ephemeral: Self = try .init(testing.arena_allocator, root, .{ .ephemeral = &last_id }, frame, .{});
+    try ephemeral.textStringify(&got.writer);
+
+    try testing.expectEqual(want.written(), got.written());
+    try testing.expect(std.mem.startsWith(u8, got.written(), "1 "));
+    try testing.expectEqual(registry.lookup_by_id.count(), last_id);
 }
 
 test "SemanticTree: JSON exposes custom ARIA states without changing native checked" {
@@ -1269,7 +1384,7 @@ test "SemanticTree: JSON exposes custom ARIA states without changing native chec
     var page = try testing.pageTest("cdp/ax_aria_states.html", .{});
     defer page.close();
     const frame = page.frame().?;
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .prune = false });
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = false });
 
     const json = try std.json.Stringify.valueAlloc(testing.allocator, st, .{});
     defer testing.allocator.free(json);
@@ -1330,7 +1445,7 @@ test "SemanticTree text without ids, with link targets" {
         \\<button>Send</button>
     );
 
-    const st: Self = try .init(testing.arena_allocator, div.asNode(), &registry, frame, .{ .ids = false, .link_urls = true });
+    const st: Self = try .init(testing.arena_allocator, div.asNode(), .{ .persisted = &registry }, frame, .{ .ids = false, .link_urls = true });
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
     try st.textStringify(&aw.writer);
@@ -1357,7 +1472,7 @@ test "SemanticTree max_depth" {
     defer page.close();
     const frame = page.frame().?;
 
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .prune = false, .max_depth = 1 });
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = false, .max_depth = 1 });
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
@@ -1368,6 +1483,18 @@ test "SemanticTree max_depth" {
     try testing.expect(std.mem.find(u8, text_str, "other") == null);
 }
 
+test "SemanticTree: XHTML CDATA" {
+    var registry: NodeRegistry = .init(testing.allocator);
+    defer registry.deinit();
+    var page = try testing.pageTest("frames/support/xhtml_page.xhtml", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    const st: Self = try .init(testing.arena_allocator, frame.document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = false });
+    var aw: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    try st.textStringify(&aw.writer);
+    try testing.expect(std.mem.find(u8, aw.written(), "Visible CDATA") != null);
+}
+
 test "SemanticTree: a slotted element inherits its slot's display" {
     var registry: NodeRegistry = .init(testing.allocator);
     defer registry.deinit();
@@ -1376,7 +1503,7 @@ test "SemanticTree: a slotted element inherits its slot's display" {
     defer page.close();
     const frame = page.frame().?;
 
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .prune = false });
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = false });
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
@@ -1384,6 +1511,56 @@ test "SemanticTree: a slotted element inherits its slot's display" {
 
     try testing.expect(std.mem.find(u8, aw.written(), "slotted-shown") != null);
     try testing.expect(std.mem.find(u8, aw.written(), "slotted-hidden") == null);
+}
+
+test "SemanticTree: walks the flat tree" {
+    var registry: NodeRegistry = .init(testing.allocator);
+    defer registry.deinit();
+
+    var page = try testing.pageTest("cdp/shadow_dom.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = false });
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try st.textStringify(&aw.writer);
+
+    const text = aw.written();
+    for ([_][]const u8{ "button 'Apply'", "button 'in-closed'", "link 'in-closed-link'", "slotted-text" }) |want| {
+        try testing.expect(std.mem.find(u8, text, want) != null);
+    }
+    try testing.expect(std.mem.find(u8, text, "unslotted-text") == null);
+}
+
+test "SemanticTree: an xpath stays in the light tree" {
+    var registry: NodeRegistry = .init(testing.allocator);
+    defer registry.deinit();
+
+    var page = try testing.pageTest("cdp/shadow_dom_refs.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = false });
+    const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, st, .{});
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, json, .{});
+
+    var xpaths: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+    var pending: std.ArrayList(std.json.Value) = .empty;
+    try pending.append(testing.arena_allocator, root);
+    while (pending.pop()) |value| {
+        const obj = value.object;
+        const xpath = if (obj.get("xpath")) |x| x.string else null;
+        if (obj.get("nodeValue")) |text| try xpaths.put(testing.arena_allocator, text.string, xpath);
+        if (obj.get("attributes")) |attrs| if (attrs.object.get("id")) |id| try xpaths.put(testing.arena_allocator, id.string, xpath);
+        for (obj.get("children").?.array.items) |child| try pending.append(testing.arena_allocator, child);
+    }
+
+    try testing.expectEqual("/html[1]/body[1]/x-host[1]/button[1]", xpaths.get("light").?.?);
+    try testing.expectEqual("/html[1]/body[1]/x-host[1]/button[1]/text()[1]", xpaths.get("light-btn").?.?);
+    try testing.expectEqual(null, xpaths.get("shadow").?);
+    try testing.expectEqual(null, xpaths.get("shadow-btn").?);
 }
 
 test "SemanticTree: visibility:hidden drops the element, not a visible descendant" {
@@ -1395,7 +1572,7 @@ test "SemanticTree: visibility:hidden drops the element, not a visible descendan
     const frame = page.frame().?;
 
     for ([_]bool{ false, true }) |prune| {
-        const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .prune = prune });
+        const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = prune });
 
         var aw: std.Io.Writer.Allocating = .init(testing.allocator);
         defer aw.deinit();
@@ -1410,6 +1587,30 @@ test "SemanticTree: visibility:hidden drops the element, not a visible descendan
     }
 }
 
+test "SemanticTree: content-visibility: hidden drops the element's contents" {
+    var registry: NodeRegistry = .init(testing.allocator);
+    defer registry.deinit();
+
+    var page = try testing.pageTest("cdp/skipped_contents.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    for ([_]bool{ false, true }) |prune| {
+        const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = prune });
+
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        try st.textStringify(&aw.writer);
+        const text = aw.written();
+
+        try testing.expect(std.mem.find(u8, text, "Skipped") == null);
+        try testing.expect(std.mem.find(u8, text, "Collapsed section") == null);
+        // Not on a plain inline box
+        try testing.expect(std.mem.find(u8, text, "Inline still shown") != null);
+        try testing.expect(std.mem.find(u8, text, "Page content") != null);
+    }
+}
+
 test "SemanticTree: the cascade decides whether `hidden` hides, not the raw attribute" {
     var registry: NodeRegistry = .init(testing.allocator);
     defer registry.deinit();
@@ -1418,7 +1619,7 @@ test "SemanticTree: the cascade decides whether `hidden` hides, not the raw attr
     defer page.close();
     const frame = page.frame().?;
 
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .prune = false });
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .prune = false });
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
@@ -1456,7 +1657,7 @@ test "SemanticTree: deep nesting doesn't overflow the native stack" {
     try link.setAttribute(.wrap("href"), .wrap("#"), frame);
     _ = try link.asNode().appendChild(top, frame);
 
-    const st: Self = try .init(testing.arena_allocator, link.asNode(), &registry, frame, .{});
+    const st: Self = try .init(testing.arena_allocator, link.asNode(), .{ .persisted = &registry }, frame, .{});
     const json_str = try std.json.Stringify.valueAlloc(testing.allocator, st, .{});
     defer testing.allocator.free(json_str);
 
@@ -1474,7 +1675,7 @@ test "SemanticTree: a named heading or code keeps its links" {
     const frame = page.frame().?;
 
     for ([_]bool{ false, true }) |interactive_only| {
-        const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .interactive_only = interactive_only });
+        const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .interactive_only = interactive_only });
 
         var aw: std.Io.Writer.Allocating = .init(testing.allocator);
         defer aw.deinit();
@@ -1500,7 +1701,7 @@ test "SemanticTree: a multi-line name or value stays on its node's line" {
     defer page.close();
     const frame = page.frame().?;
 
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{});
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{});
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
@@ -1521,7 +1722,7 @@ test "SemanticTree: maxBytes keeps alerts and controls, marks the rest" {
     const frame = page.frame().?;
 
     const max_bytes = 500;
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .max_bytes = max_bytes });
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .max_bytes = max_bytes });
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
@@ -1548,7 +1749,7 @@ test "SemanticTree: maxBytes keeps a dialog, not its text" {
     const frame = page.frame().?;
 
     const max_bytes = 300;
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .max_bytes = max_bytes });
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .max_bytes = max_bytes });
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
@@ -1569,7 +1770,7 @@ test "SemanticTree: maxBytes ranks headings first and navigation last" {
     const frame = page.frame().?;
 
     const max_bytes = 300;
-    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), &registry, frame, .{ .max_bytes = max_bytes });
+    const st: Self = try .init(testing.arena_allocator, frame.window._document.asNode(), .{ .persisted = &registry }, frame, .{ .max_bytes = max_bytes });
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();

@@ -20,7 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Factory = @import("../../Factory.zig");
 const Frame = @import("../../Frame.zig");
 const Form = @import("../element/html/Form.zig");
@@ -119,7 +119,7 @@ pub fn initWithCharset(form_: ?*Form, submitter: ?*Element, charset: []const u8,
     // The formdata event gets its own FormData over the entry list.
     const event_data = try create(exec);
     event_data.acquireRef();
-    defer event_data.releaseRef(exec.page);
+    defer event_data.releaseRef(exec.page.group);
 
     event_data._entries = try collectForm(event_data._arena.allocator(), form, submitter, charset, frame);
 
@@ -157,7 +157,7 @@ fn create(exec: *const Execution) !*FormData {
 
 fn clone(self: *FormData, exec: *const Execution) !*FormData {
     const form_data = try create(exec);
-    errdefer form_data.deinit(exec.page);
+    errdefer form_data.deinit(exec.page.group);
 
     const allocator = form_data._arena.allocator();
     try form_data._entries.ensureTotalCapacity(allocator, self._entries.items.len);
@@ -208,7 +208,7 @@ pub fn initFromMultipart(bytes: []const u8, boundary: []const u8, exec: *const E
     // On failure, drop the refs parseMultipart acquired on the file entries
     // appended so far (runs before the arena release above frees the list).
     errdefer for (form_data._entries.items) |entry| switch (entry.value) {
-        .file => |file| file.releaseRef(exec.page),
+        .file => |file| file.releaseRef(exec.page.group),
         else => {},
     };
 
@@ -216,10 +216,10 @@ pub fn initFromMultipart(bytes: []const u8, boundary: []const u8, exec: *const E
     return form_data;
 }
 
-pub fn deinit(self: *FormData, page: *Page) void {
+pub fn deinit(self: *FormData, group: *PageGroup) void {
     for (self._entries.items) |entry| {
         switch (entry.value) {
-            .file => |file| file.releaseRef(page),
+            .file => |file| file.releaseRef(group),
             else => {},
         }
     }
@@ -227,8 +227,8 @@ pub fn deinit(self: *FormData, page: *Page) void {
     self._arena.release();
 }
 
-pub fn releaseRef(self: *FormData, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *FormData, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *FormData) void {
@@ -268,9 +268,20 @@ const EntryValue = union(enum) {
     bytes: []const u8, //must be last, everything can coerce to a []const u8
 };
 
+// https://xhr.spec.whatwg.org/#dom-formdata-set
 pub fn set(self: *FormData, name: String, value: EntryValue, filename: ?[]const u8, exec: *Execution) !void {
-    self.deleteByName(name, exec);
-    return self.append(name.str(), value, filename, exec);
+    // append validates and builds the entry, so nothing is removed if it fails.
+    try self.append(name.str(), value, filename, exec);
+
+    const items = self._entries.items;
+    const first = for (items[0 .. items.len - 1], 0..) |*entry, i| {
+        if (entry.name.eql(name)) break i;
+    } else return;
+
+    // The new entry takes the first match's place; that match, now last, is
+    // removed with the others.
+    std.mem.swap(Entry, &items[first], &items[items.len - 1]);
+    self.deleteByName(name, first + 1, exec);
 }
 
 // https://xhr.spec.whatwg.org/#create-an-entry
@@ -337,24 +348,26 @@ pub fn appendText(self: *FormData, name: []const u8, value: []const u8) !void {
 }
 
 pub fn delete(self: *FormData, name: String, exec: *Execution) void {
-    self.deleteByName(name, exec);
+    self.deleteByName(name, 0, exec);
 }
 
-fn deleteByName(self: *FormData, name: String, exec: *Execution) void {
-    var i: usize = 0;
-    while (i < self._entries.items.len) {
-        if (self._entries.items[i].name.eql(name)) {
-            const entry = self._entries.swapRemove(i);
-
+// Removes the entries named `name` at or after `start`, keeping the order of
+// the rest.
+fn deleteByName(self: *FormData, name: String, start: usize, exec: *Execution) void {
+    const items = self._entries.items;
+    var kept = start;
+    for (items[start..]) |entry| {
+        if (entry.name.eql(name)) {
             switch (entry.value) {
-                .file => |file| file.releaseRef(exec.page),
+                .file => |file| file.releaseRef(exec.page.group),
                 else => {},
             }
-
             continue;
         }
-        i += 1;
+        items[kept] = entry;
+        kept += 1;
     }
+    self._entries.shrinkRetainingCapacity(kept);
 }
 
 pub fn keys(self: *FormData, exec: *const js.Execution) !*KeyIterator {
@@ -734,7 +747,7 @@ fn parseMultipart(self: *FormData, bytes: []const u8, boundary: []const u8, exec
         if (parsed.filename) |filename| {
             const decoded_filename = try decodeMultipartName(self._arena.allocator(), filename);
             const file = try fileFromBytes(content, content_type, decoded_filename, exec);
-            errdefer file.releaseRef(exec.page);
+            errdefer file.releaseRef(exec.page.group);
 
             try self._entries.append(self._arena.allocator(), .{
                 .name = try String.init(self._arena.allocator(), name, .{}),
@@ -817,8 +830,8 @@ pub const Iterator = struct {
         self.fd.acquireRef();
     }
 
-    pub fn releaseRef(self: *Iterator, page: *Page) void {
-        self.fd.releaseRef(page);
+    pub fn releaseRef(self: *Iterator, group: *PageGroup) void {
+        self.fd.releaseRef(group);
     }
 
     pub fn next(self: *Iterator, exec: *const Execution) !?Iterator.Entry {
@@ -955,7 +968,7 @@ fn collectForm(arena: Allocator, form_: ?*Form, submitter_: ?*Element, charset: 
             }
 
             if (element.is(Form.TextArea)) |textarea| {
-                break :blk textarea.getValue();
+                break :blk try textarea.getValue(arena);
             }
 
             if (submitter_) |submitter| {
@@ -1119,7 +1132,7 @@ test "FormData: multipart with file" {
     defer testing.test_session.closeAllPages();
 
     const file = try buildTestFile(allocator, frame.page, "hello.txt", "text/plain", "hello");
-    defer file._proto.releaseRef(frame.page);
+    defer file._proto.releaseRef(frame.page_group);
 
     var fd = FormData{
         ._rc = .{},
@@ -1156,7 +1169,7 @@ test "FormData: multipart with empty file defaults to octet-stream" {
     defer testing.test_session.closeAllPages();
 
     const file = try buildTestFile(allocator, frame.page, "", "", "");
-    defer file._proto.releaseRef(frame.page);
+    defer file._proto.releaseRef(frame.page_group);
 
     var fd = FormData{
         ._rc = .{},
@@ -1189,7 +1202,7 @@ test "FormData: multipart escapes file name and filename" {
     defer testing.test_session.closeAllPages();
 
     const file = try buildTestFile(allocator, frame.page, "a\"b\r\nc.txt", "text/plain", "x");
-    defer file._proto.releaseRef(frame.page);
+    defer file._proto.releaseRef(frame.page_group);
 
     var fd = FormData{
         ._rc = .{},
@@ -1222,7 +1235,7 @@ test "FormData: file entry collapses to filename in urlencode" {
     defer testing.test_session.closeAllPages();
 
     const file = try buildTestFile(allocator, frame.page, "hello.txt", "text/plain", "hello");
-    defer file._proto.releaseRef(frame.page);
+    defer file._proto.releaseRef(frame.page_group);
 
     var fd = FormData{
         ._rc = .{},
@@ -1424,7 +1437,7 @@ test "FormData: multipart parse with file" {
         "bytes\r\n" ++
         "--B--\r\n", "B", &frame.js.execution);
     defer for (fd._entries.items) |entry| switch (entry.value) {
-        .file => |file| file.releaseRef(frame.page),
+        .file => |file| file.releaseRef(frame.page_group),
         else => {},
     };
 

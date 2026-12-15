@@ -20,7 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 
 const Event = @import("../Event.zig");
@@ -126,9 +126,9 @@ fn initWithTrusted(typ: []const u8, _opts: ?Options, trusted: bool, frame: *Fram
     return event;
 }
 
-pub fn deinit(self: *TouchEvent, page: *Page) void {
+pub fn deinit(self: *TouchEvent, group: *PageGroup) void {
     for ([_][]const *Touch{ self._touches, self._target_touches, self._changed_touches }) |list| {
-        for (list) |touch| touch.releaseRef(page);
+        for (list) |touch| touch.releaseRef(group);
     }
 }
 
@@ -169,22 +169,6 @@ fn getChangedTouches(self: *TouchEvent) !*TouchList {
     return self.touchList(self._changed_touches, &self._changed_list);
 }
 
-pub fn getAltKey(self: *const TouchEvent) bool {
-    return self._alt_key;
-}
-
-pub fn getMetaKey(self: *const TouchEvent) bool {
-    return self._meta_key;
-}
-
-pub fn getCtrlKey(self: *const TouchEvent) bool {
-    return self._ctrl_key;
-}
-
-pub fn getShiftKey(self: *const TouchEvent) bool {
-    return self._shift_key;
-}
-
 pub const JsApi = struct {
     pub const bridge = js.Bridge(TouchEvent);
 
@@ -197,10 +181,10 @@ pub const JsApi = struct {
     pub const touches = bridge.accessor(TouchEvent.getTouches, null, .{});
     pub const targetTouches = bridge.accessor(TouchEvent.getTargetTouches, null, .{});
     pub const changedTouches = bridge.accessor(TouchEvent.getChangedTouches, null, .{});
-    pub const altKey = bridge.accessor(TouchEvent.getAltKey, null, .{});
-    pub const metaKey = bridge.accessor(TouchEvent.getMetaKey, null, .{});
-    pub const ctrlKey = bridge.accessor(TouchEvent.getCtrlKey, null, .{});
-    pub const shiftKey = bridge.accessor(TouchEvent.getShiftKey, null, .{});
+    pub const altKey = bridge.fastAccessor("_alt_key", null);
+    pub const metaKey = bridge.fastAccessor("_meta_key", null);
+    pub const ctrlKey = bridge.fastAccessor("_ctrl_key", null);
+    pub const shiftKey = bridge.fastAccessor("_shift_key", null);
 };
 
 const testing = @import("../../../testing.zig");
@@ -213,7 +197,7 @@ test "WebApi: TouchEvent caches its touch lists" {
 
     const event = try initTrustedWithTouch("touchstart", null, target, .{ .x = 10, .y = 20 }, frame);
     event.asEvent().acquireRef();
-    defer event.asEvent().releaseRef(frame.page);
+    defer event.asEvent().releaseRef(frame.page_group);
 
     try testing.expect(try event.getTouches() == try event.getTouches());
     try testing.expect(try event.getTargetTouches() == try event.getTargetTouches());
@@ -234,7 +218,7 @@ test "WebApi: TouchEvent releases its touches" {
     const event = try initTrustedWithTouch("touchstart", null, target, .{ .x = 10, .y = 20 }, frame);
     const touch = event._trusted_touch.?;
     touch.acquireRef();
-    defer touch.releaseRef(frame.page);
+    defer touch.releaseRef(frame.page_group);
 
     // One ref per list, plus ours.
     try testing.expectEqual(4, touch._rc._refs.load(.monotonic));

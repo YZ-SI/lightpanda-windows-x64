@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const html5ever = @import("../../parser/html5ever.zig");
 
@@ -75,27 +76,19 @@ pub fn init(label_: ?[]const u8, opts_: ?InitOpts, page: *Page) !*TextDecoder {
     return self;
 }
 
-pub fn deinit(self: *TextDecoder, _: *Page) void {
+pub fn deinit(self: *TextDecoder, _: *PageGroup) void {
     if (self._decoder) |decoder| {
         html5ever.encoding_decoder_free(decoder);
     }
     self._arena.release();
 }
 
-pub fn releaseRef(self: *TextDecoder, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *TextDecoder, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *TextDecoder) void {
     self._rc.acquire();
-}
-
-fn getIgnoreBOM(self: *const TextDecoder) bool {
-    return self._ignore_bom;
-}
-
-fn getFatal(self: *const TextDecoder) bool {
-    return self._fatal;
 }
 
 fn getEncoding(self: *TextDecoder) ![]const u8 {
@@ -234,8 +227,8 @@ pub const JsApi = struct {
     pub const constructor = bridge.constructor(TextDecoder.init, .{});
     pub const decode = bridge.function(TextDecoder.decode, .{});
     pub const encoding = bridge.accessor(TextDecoder.getEncoding, null, .{});
-    pub const fatal = bridge.accessor(TextDecoder.getFatal, null, .{});
-    pub const ignoreBOM = bridge.accessor(TextDecoder.getIgnoreBOM, null, .{});
+    pub const fatal = bridge.fastAccessor("_fatal", null);
+    pub const ignoreBOM = bridge.fastAccessor("_ignore_bom", null);
 };
 
 const testing = @import("../../../testing.zig");

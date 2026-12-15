@@ -23,6 +23,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 const Factory = @import("../../Factory.zig");
 
@@ -62,9 +63,9 @@ _type: Type,
 _rc: lp.RC = .{},
 _arena: *lp.Arena,
 // where tasks run and events dispatch
-_frame: *Frame,
+_frame: js.FrameHandle,
 // for releasing refs: teardown can outlive the frame
-_page: *Page,
+_page_group: *PageGroup,
 _sample_rate: f32,
 // the first frame of the next quantum to render
 _current_frame: u64 = 0,
@@ -105,33 +106,33 @@ pub fn init(typ: Type, arena: *lp.Arena, sample_rate: f32, frame: *Frame) BaseAu
         ._proto = undefined,
         ._type = typ,
         ._arena = arena,
-        ._frame = frame,
-        ._page = frame.page,
+        ._frame = frame.handle(),
+        ._page_group = frame.page_group,
         ._sample_rate = sample_rate,
     };
 }
 
-pub fn deinit(self: *BaseAudioContext, page: *Page) void {
+pub fn deinit(self: *BaseAudioContext, group: *PageGroup) void {
     for (self._nodes.items) |node| {
         switch (node._type) {
             .scheduled_source => {
                 const source = node.subtype(AudioScheduledSourceNode);
                 switch (source._type) {
-                    .oscillator => source.subtype(OscillatorNode).deinit(page),
-                    .buffer_source => source.subtype(AudioBufferSourceNode).deinit(page),
+                    .oscillator => source.subtype(OscillatorNode).deinit(group),
+                    .buffer_source => source.subtype(AudioBufferSourceNode).deinit(group),
                     .constant_source => {},
                 }
             },
-            .convolver => node.subtype(ConvolverNode).deinit(page),
+            .convolver => node.subtype(ConvolverNode).deinit(group),
             .destination, .dynamics_compressor, .gain => {},
         }
-        page.removeTarget(node.asEventTarget());
+        group.removeTarget(node.asEventTarget());
     }
     switch (self._type) {
-        .offline => self.subtype(OfflineAudioContext).deinit(page),
+        .offline => self.subtype(OfflineAudioContext).deinit(group),
         .realtime => {},
     }
-    page.removeTarget(self.asEventTarget());
+    group.removeTarget(self.asEventTarget());
     self._arena.release();
 }
 
@@ -139,8 +140,8 @@ pub fn acquireRef(self: *BaseAudioContext) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *BaseAudioContext, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *BaseAudioContext, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn asEventTarget(self: *BaseAudioContext) *EventTarget {
@@ -207,7 +208,7 @@ pub fn renderQuantum(self: *BaseAudioContext, local: *const js.Local) !*const Bu
 
 // Listeners run script, so the list is re-read after each one.
 pub fn dispatchEnded(self: *BaseAudioContext) void {
-    const frame = self._frame;
+    const frame = self._frame.get() orelse return;
     while (self._finished.items.len > 0) {
         const source = self._finished.orderedRemove(0);
         const target = source.asEventTarget();
@@ -243,11 +244,12 @@ const StateChangeTask = struct {
     context: *BaseAudioContext,
 
     fn queue(context: *BaseAudioContext) !void {
-        const frame = context._frame;
+        // No event for a context whose document is gone.
+        const frame = context._frame.get() orelse return;
         const task = try frame._factory.create(StateChangeTask{ .context = context });
         errdefer frame._factory.destroy(task);
         context.acquireRef();
-        errdefer context.releaseRef(frame.page);
+        errdefer context.releaseRef(frame.page_group);
         try frame.js.scheduler.add(task, run, 0, .{
             .name = "AudioContext.statechange",
             .finalizer = cancelled,
@@ -257,10 +259,11 @@ const StateChangeTask = struct {
     fn run(ctx: *anyopaque) !?u32 {
         const task: *StateChangeTask = @ptrCast(@alignCast(ctx));
         const context = task.context;
-        const frame = context._frame;
-        frame._factory.destroy(task);
-        defer context.releaseRef(frame.page);
+        const group = context._page_group;
+        group.factory.destroy(task);
+        defer context.releaseRef(group);
 
+        const frame = context._frame.get() orelse return null;
         const target = context.asEventTarget();
         if (frame._event_manager.hasDirectListeners(target, "statechange")) {
             const event = try Event.initTrusted(comptime .wrap("statechange"), .{}, frame.page);
@@ -272,18 +275,14 @@ const StateChangeTask = struct {
     fn cancelled(ctx: *anyopaque) void {
         const task: *StateChangeTask = @ptrCast(@alignCast(ctx));
         const context = task.context;
-        const frame = context._frame;
-        frame._factory.destroy(task);
-        context.releaseRef(frame.page);
+        const group = context._page_group;
+        group.factory.destroy(task);
+        context.releaseRef(group);
     }
 };
 
 fn getDestination(self: *const BaseAudioContext) *AudioDestinationNode {
     return self._destination;
-}
-
-fn getSampleRate(self: *const BaseAudioContext) f32 {
-    return self._sample_rate;
 }
 
 fn getCurrentTime(self: *const BaseAudioContext) f64 {
@@ -343,7 +342,7 @@ fn decodeAudioData(self: *BaseAudioContext, audio_data: js.Value, success_: ?js.
     }
     const local = frame.js.local.?;
     const bytes = try audio_data.toZig(js.BufferSource);
-    const buffer: ?*AudioBuffer = self.decode(bytes.bytes(), local) catch |err| switch (err) {
+    const buffer: ?*AudioBuffer = self.decode(bytes.bytes(), local, frame.page) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
     };
@@ -352,7 +351,7 @@ fn decodeAudioData(self: *BaseAudioContext, audio_data: js.Value, success_: ?js.
         b.acquireRef();
     }
     errdefer if (buffer) |b| {
-        b.releaseRef(frame.page);
+        b.releaseRef(frame.page_group);
     };
 
     const resolver = local.createPromiseResolver();
@@ -379,13 +378,14 @@ fn decodeAudioData(self: *BaseAudioContext, audio_data: js.Value, success_: ?js.
     return resolver.promise();
 }
 
-fn decode(self: *BaseAudioContext, bytes: []const u8, local: *const js.Local) !*AudioBuffer {
+fn decode(self: *BaseAudioContext, bytes: []const u8, local: *const js.Local, page: *Page) !*AudioBuffer {
     const parsed = try wav.parse(bytes);
-    if (parsed.channels > AudioBuffer.max_channels) {
+    // an AudioBuffer has at least one frame
+    if (parsed.frames == 0 or parsed.channels > AudioBuffer.max_channels) {
         return error.EncodingError;
     }
     const length = parsed.resampledLength(self._sample_rate);
-    const buffer = try AudioBuffer.create(parsed.channels, length, self._sample_rate, local, self._page);
+    const buffer = try AudioBuffer.create(parsed.channels, length, self._sample_rate, local, page);
     for (0..parsed.channels) |c| {
         parsed.resample(c, self._sample_rate, buffer.channelData(c, local));
     }
@@ -402,12 +402,12 @@ const DecodeTask = struct {
     // Once queued, the task owns the handles and the buffer ref.
     fn queue(task: DecodeTask) !void {
         const context = task.context;
-        const frame = context._frame;
+        const frame = context._frame.get() orelse return error.InvalidStateError;
         const created = try frame._factory.create(task);
         errdefer frame._factory.destroy(created);
 
         context.acquireRef();
-        errdefer context.releaseRef(frame.page);
+        errdefer context.releaseRef(frame.page_group);
 
         try frame.js.scheduler.add(created, run, 0, .{
             .name = "BaseAudioContext.decodeAudioData",
@@ -420,8 +420,9 @@ const DecodeTask = struct {
         defer task.destroy();
         const context = task.context;
 
+        const frame = context._frame.get() orelse return null;
         var ls: js.Local.Scope = undefined;
-        context._frame.js.localScope(&ls);
+        frame.js.localScope(&ls);
         defer ls.deinit();
         const local = &ls.local;
         const resolver = task.resolver.local(local);
@@ -453,7 +454,7 @@ const DecodeTask = struct {
 
     fn destroy(task: *DecodeTask) void {
         const context = task.context;
-        const frame = context._frame;
+        const group = context._page_group;
         task.resolver.release();
 
         if (task.success) |f| {
@@ -465,11 +466,11 @@ const DecodeTask = struct {
         }
 
         if (task.buffer) |b| {
-            b.releaseRef(frame.page);
+            b.releaseRef(group);
         }
 
-        frame._factory.destroy(task);
-        context.releaseRef(frame.page);
+        group.factory.destroy(task);
+        context.releaseRef(group);
     }
 };
 
@@ -482,7 +483,7 @@ pub const JsApi = struct {
     };
 
     pub const destination = bridge.accessor(BaseAudioContext.getDestination, null, .{});
-    pub const sampleRate = bridge.accessor(BaseAudioContext.getSampleRate, null, .{});
+    pub const sampleRate = bridge.fastAccessor("_sample_rate", null);
     pub const currentTime = bridge.accessor(BaseAudioContext.getCurrentTime, null, .{});
     pub const state = bridge.accessor(BaseAudioContext.getState, null, .{});
     pub const onstatechange = EventTarget.handlerAccessor(BaseAudioContext, "statechange");

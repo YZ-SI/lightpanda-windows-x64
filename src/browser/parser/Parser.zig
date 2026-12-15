@@ -180,7 +180,7 @@ fn appendTextChunk(self: *Parser, parent: *Node, txt: []const u8) !void {
     }
 
     if (parent.lastChild()) |sibling| {
-        if (sibling.is(CData.Text)) |tn| {
+        if (sibling.exclusiveText()) |tn| {
             // Existing text sibling without a matching pending_text. Seed the
             // buf from its _data and register pending so subsequent chunks
             // accumulate cheaply.
@@ -214,6 +214,7 @@ const Error = struct {
         append,
         create_element,
         create_comment,
+        create_cdata,
         create_processing_instruction,
         append_doctype_to_document,
         add_attrs_if_missing,
@@ -304,6 +305,7 @@ pub fn parseXML(self: *Parser, xml: []const u8) void {
         xmlParseErrorCallback,
         popCallback,
         createCommentCallback,
+        createCDATASectionCallback,
         createProcessingInstruction,
         appendDoctypeToDocument,
         addAttrsIfMissingCallback,
@@ -614,8 +616,8 @@ fn _createElementCallback(self: *Parser, data: *anyopaque, qname: h5e.QualName, 
     if (namespace == .unknown and namespace_string.len > 0) {
         // Same as Document.createElementNS: keep the URI so namespaceURI and
         // lookupNamespaceURI can return it.
-        const page = self.document._page;
-        try page.element_namespace_uris.put(page.arena, node.as(Element), try frame.dupeString(namespace_string));
+        const group = self.document._page_group;
+        try group.element_namespace_uris.put(group.arena, node.as(Element), try frame.dupeString(namespace_string));
     }
 
     const pn = try self.arena.create(ParsedNode);
@@ -637,6 +639,25 @@ fn createCommentCallback(ctx: *anyopaque, str: h5e.StringSlice) callconv(.c) ?*a
 }
 fn _createCommentCallback(self: *Parser, str: []const u8) !*anyopaque {
     const node = try Frame.node_factory.createComment(self.creation_document, str);
+    const pn = try self.arena.create(ParsedNode);
+    pn.* = .{
+        .data = null,
+        .node = node,
+    };
+    return pn;
+}
+
+fn createCDATASectionCallback(ctx: *anyopaque, str: h5e.StringSlice) callconv(.c) ?*anyopaque {
+    const self: *Parser = @ptrCast(@alignCast(ctx));
+    const cp = self.frame._ce_reactions.push();
+    defer self.frame._ce_reactions.popAndInvoke(cp, self.frame);
+    return self._createCDATASectionCallback(str.slice()) catch |err| {
+        self.err = .{ .err = err, .source = .create_cdata };
+        return null;
+    };
+}
+fn _createCDATASectionCallback(self: *Parser, str: []const u8) !*anyopaque {
+    const node = try Frame.node_factory.createCDATASection(self.creation_document, str);
     const pn = try self.arena.create(ParsedNode);
     pn.* = .{
         .data = null,
@@ -834,7 +855,7 @@ fn _appendCallback(self: *Parser, parent_pn: *ParsedNode, node_or_text: h5e.Node
 // new node, the root node of existing nodes doesn't change and we don't bump
 // dom_version, so we can cache this.
 fn rootOf(self: *Parser, pn: *ParsedNode) *Node {
-    const version = self.frame.page.dom_version;
+    const version = self.frame.page_group.dom_version;
     if (pn.root) |root| {
         if (pn.root_version == version) {
             return root;
@@ -883,9 +904,9 @@ fn rebuildIn(self: *Parser, node: *Node, document: *Node.Document) !*Node {
     const copy = try Frame.node_factory.createElementNS(document, element._namespace, element.getTagNameDump(), RebuiltAttributes{ .list = &element._attributes });
     if (element._namespace == .unknown) {
         // The URI lives in a side table, see _createElementCallback.
-        const page = self.document._page;
-        if (page.element_namespace_uris.fetchRemove(element)) |entry| {
-            try page.element_namespace_uris.put(page.arena, copy.as(Element), entry.value);
+        const group = self.document._page_group;
+        if (group.element_namespace_uris.fetchRemove(element)) |entry| {
+            try group.element_namespace_uris.put(group.arena, copy.as(Element), entry.value);
         }
     }
     return copy;
@@ -941,6 +962,18 @@ fn _reparentChildrenCallback(self: *Parser, node_pn: *ParsedNode, new_parent_pn:
         }
         new_parent_pn.placed = true;
     }
+
+    // A custom element reaction on new_parent can have moved it under one of
+    // node's children. When this is detected, it is removed and left out.
+    // https://bugzilla.mozilla.org/show_bug.cgi?id=2055869
+    var ancestor = new_parent;
+    while (ancestor._parent) |parent| : (ancestor = parent) {
+        if (parent == node) {
+            self.frame.removeNode(node, ancestor, .{ .reconnect_to = null });
+            break;
+        }
+    }
+
     try self.frame.appendAllChildren(node, new_parent);
 }
 
@@ -1103,6 +1136,10 @@ fn pollTerminate(self: *Parser) bool {
 const testing = @import("../../testing.zig");
 const TreeWalker = @import("../webapi/TreeWalker.zig");
 test "Parser: isWellFormedXML" {
+    try testing.expectEqual(true, isWellFormedXML("<r xmlns=\"urn:a\"><![CDATA[x<y]]><![CDATA[]]></r>"));
+    try testing.expectEqual(false, isWellFormedXML("<![CDATA[]]><r/>"));
+    try testing.expectEqual(false, isWellFormedXML("<r/><![CDATA[ ]]>"));
+    try testing.expectEqual(false, isWellFormedXML("<r><![CDATA[unclosed</r>"));
     try testing.expectEqual(true, isWellFormedXML("<?xml version=\"1.0\"?><a><b/>&nbsp;&amp;</a>"));
     try testing.expectEqual(true, isWellFormedXML("<!DOCTYPE svg [ <!ENTITY x \"y\"> ]><svg/>"));
     try testing.expectEqual(false, isWellFormedXML("<a><b></a>"));

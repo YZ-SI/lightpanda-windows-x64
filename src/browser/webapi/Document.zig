@@ -26,24 +26,28 @@ const EventTarget = @import("EventTarget.zig");
 const URL = @import("../URL.zig");
 const IdMap = @import("../IdMap.zig");
 const js = @import("../js/js.zig");
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 const layout = @import("../layout.zig");
 const Parser = @import("../parser/Parser.zig");
 const StyleManager = @import("../StyleManager.zig");
 const exec_command = @import("../frame/exec_command.zig");
 
+const Selector = @import("selector/Selector.zig");
+const FontFaceSet = @import("css/FontFaceSet.zig");
+const CSSStyleSheet = @import("css/CSSStyleSheet.zig");
+const StyleSheetList = @import("css/StyleSheetList.zig");
+const AdoptedStyleSheets = @import("css/AdoptedStyleSheets.zig");
+const DocumentTimeline = @import("animation/DocumentTimeline.zig");
+
 const Node = @import("Node.zig");
 const Element = @import("Element.zig");
 const Location = @import("Location.zig");
 const collections = @import("collections.zig");
-const Selector = @import("selector/Selector.zig");
 const DOMTreeWalker = @import("DOMTreeWalker.zig");
 const TreeWalker = @import("TreeWalker.zig");
 const DOMNodeIterator = @import("DOMNodeIterator.zig");
 const DOMImplementation = @import("DOMImplementation.zig");
-const StyleSheetList = @import("css/StyleSheetList.zig");
-const FontFaceSet = @import("css/FontFaceSet.zig");
 const Selection = @import("Selection.zig");
 const ModelContext = @import("ModelContext.zig");
 const Sanitizer = @import("Sanitizer.zig");
@@ -55,6 +59,7 @@ pub const HTMLDocument = @import("HTMLDocument.zig");
 
 const log = lp.log;
 const String = lp.String;
+const Allocator = std.mem.Allocator;
 
 const Document = @This();
 
@@ -62,7 +67,7 @@ pub const Proto = Node;
 
 _type: Type,
 _proto: *Node,
-_page: *Page,
+_page_group: *PageGroup,
 _index: u32, // browser.documents index
 _frame: ?*Frame = null,
 _template_contents_owner: ?*Document = null,
@@ -89,16 +94,22 @@ _active_element: ?*Element = null,
 _style_sheets: ?*StyleSheetList = null,
 _implementation: ?*DOMImplementation = null,
 _fonts: ?*FontFaceSet = null,
+_timeline: ?*DocumentTimeline = null,
 _script_created_parser: ?Parser.Streaming = null,
 _close_requested: bool = false,
 // an execCommand is running: a nested one is refused
 _exec_command_running: bool = false,
 _exec_command_settings: exec_command.Settings = .{},
 _design_mode: bool = false,
-_adopted_style_sheets: ?js.Object.Global = null,
+_adopted_style_sheets: AdoptedStyleSheets = .{},
 _selection: Selection = .{ ._rc = .init(1) },
 // extent() cache, keyed on layout version.
 _extent: ?struct {
+    version: usize,
+    extent: Extent,
+} = null,
+// Absolute boxes can move without changing the in-flow extent.
+_positioned_scroll_extent: ?struct {
     version: usize,
     extent: Extent,
 } = null,
@@ -113,10 +124,10 @@ _modal_dialogs: std.ArrayList(*Element.Html.Dialog) = .empty,
 // document.open/close/write/writeln must throw InvalidStateError.
 _throw_on_dynamic_markup_insertion_counter: u32 = 0,
 
-pub fn deinit(self: *Document, page: *Page) void {
-    self._selection.releaseRef(page);
+pub fn deinit(self: *Document, group: *PageGroup) void {
+    self._selection.releaseRef(group);
     if (self._fonts) |f| {
-        f.releaseRef(page);
+        f.releaseRef(group);
     }
 }
 
@@ -424,7 +435,7 @@ pub fn createElementNS(self: *Document, namespace: ?[]const u8, name: []const u8
     if (ns == .unknown) {
         if (namespace) |uri| {
             const duped = try frame.dupeString(uri);
-            try self._page.element_namespace_uris.put(self._page.arena, node.as(Element), duped);
+            try self._page_group.element_namespace_uris.put(self._page_group.arena, node.as(Element), duped);
         }
     }
     return node.as(Element);
@@ -475,10 +486,8 @@ pub fn getElementsByClassName(self: *Document, class_name: []const u8, frame: *F
     return self.asNode().getElementsByClassName(class_name, frame);
 }
 
-fn getElementsByName(self: *Document, name: []const u8, frame: *Frame) !collections.NodeLive(.name) {
-    const arena = frame.page_arena;
-    const filter = try arena.dupe(u8, name);
-    return collections.NodeLive(.name).init(self.asNode(), filter, frame);
+fn getElementsByName(self: *Document, name: []const u8, frame: *Frame) !*collections.NodeList {
+    return collections.NodeList.initByName(self.asNode(), name, frame);
 }
 
 fn getChildren(self: *Document, frame: *Frame) !collections.NodeLive(.child_elements) {
@@ -513,11 +522,11 @@ pub fn extent(self: *Document) Extent {
     const style_manager = &frame._style_manager;
     var size: Extent = .{ .width = 0, .height = 0 };
 
-    // Content heights only: html's and body's own heights are this extent.
     const html_body = if (self.is(HTMLDocument) != null) self.getBody() else null;
     if (html_body) |b| {
         const body = b.asElement();
-        size.height = @max(layout.contentHeight(body, frame), style_manager.inlineSize(body, .height) orelse 0);
+        const html_declared = if (self.getDocumentElement()) |html| style_manager.rootHeight(html) orelse 0 else 0;
+        size.height = @max(self.bodyHeight(body), html_declared);
         size.width = style_manager.inlineSize(body, .width) orelse 0;
         var children: TreeWalker.FlatChildren = .init(body.asNode(), .{ .frame = frame });
         while (children.next()) |node| {
@@ -527,7 +536,7 @@ pub fn extent(self: *Document) Extent {
             }
         }
     } else if (self.getDocumentElement()) |root| {
-        size.height = layout.contentHeight(root, frame);
+        size.height = @max(layout.contentHeight(root, frame), style_manager.rootHeight(root) orelse 0);
     }
 
     // Whole pixels, like scroll offsets
@@ -539,15 +548,68 @@ pub fn extent(self: *Document) Extent {
     return size;
 }
 
+/// A declared height only grows it: positions laid out past it must still fit.
+pub fn bodyHeight(self: *Document, body: *Element) f64 {
+    const frame = self._frame orelse return 0;
+    const declared = frame._style_manager.rootHeight(body) orelse 0;
+    return @ceil(@max(layout.contentHeight(body, frame), declared));
+}
+
 /// What the viewport scrolls over: the document, at least viewport-sized.
 pub fn scrollSize(self: *Document) Extent {
     const frame = self._frame orelse return .{ .width = 0, .height = 0 };
     const size = self.extent();
+    const positioned = self.positionedScrollExtent(frame);
     const viewport = frame.page.getViewport();
     return .{
-        .width = @max(size.width, @as(f64, @floatFromInt(viewport.width))),
-        .height = @max(size.height, @as(f64, @floatFromInt(viewport.height))),
+        .width = @max(size.width, positioned.width, @as(f64, @floatFromInt(viewport.width))),
+        .height = @max(size.height, positioned.height, @as(f64, @floatFromInt(viewport.height))),
     };
+}
+
+// Out-of-flow boxes shouldn't size the body, but their border boxes can
+// extend the document's scroll range. Read them only on demand, and don't
+// repeat the walk when scroll offsets change but the geometry hasn't.
+fn positionedScrollExtent(self: *Document, frame: *Frame) Extent {
+    const style_manager = &frame._style_manager;
+    const version = style_manager.geometryVersion();
+    if (self._positioned_scroll_extent) |cached| {
+        if (cached.version == version) return cached.extent;
+    }
+
+    var size: Extent = .{ .width = 0, .height = 0 };
+    var walker: TreeWalker.FlatExcludeSelf = .init(self.asNode(), .{ .frame = frame });
+    while (walker.next()) |node| {
+        const el = node.is(Element) orelse continue;
+        const facts = style_manager.hitFacts(el);
+        if (facts.display_none or (facts.position == .fixed and !facts.contents)) {
+            walker.skipChildren();
+            continue;
+        }
+        if (facts.position != .absolute or facts.contents) continue;
+
+        const origin = layout.boxOrigin(el, frame, frame);
+        var right = origin.x + layout.boxWidth(el, frame);
+        var bottom = origin.y + layout.boxHeight(el, frame);
+
+        // An intermediate DOM box doesn't clip an absolute box that escapes
+        // it to a containing block above it. Follow the containing blocks.
+        var ancestor = style_manager.containingBlock(el);
+        while (ancestor) |box| : (ancestor = style_manager.containingBlock(box)) {
+            if (box.isRootContainer()) break;
+            const clips = style_manager.overflowClipAxes(box);
+            if (!clips.x and !clips.y) continue;
+            const clip = layout.boxOrigin(box, frame, frame);
+            // A clip on one axis must not hide overflow on the other.
+            if (clips.x) right = std.math.clamp(right, clip.x, clip.x + layout.boxWidth(box, frame));
+            if (clips.y) bottom = std.math.clamp(bottom, clip.y, clip.y + layout.boxHeight(box, frame));
+        }
+        if (right <= 0 or bottom <= 0) continue;
+        size.width = @max(size.width, @ceil(right));
+        size.height = @max(size.height, @ceil(bottom));
+    }
+    self._positioned_scroll_extent = .{ .version = version, .extent = size };
+    return size;
 }
 
 fn getSelection(self: *Document) *Selection {
@@ -567,6 +629,13 @@ fn getImplementation(self: *Document, frame: *Frame) !*DOMImplementation {
     const impl = try frame._factory.create(DOMImplementation{ ._document = self });
     self._implementation = impl;
     return impl;
+}
+
+pub fn getTimeline(self: *Document, frame: *Frame) !*DocumentTimeline {
+    if (self._timeline) |timeline| return timeline;
+    const timeline = try frame._factory.create(DocumentTimeline{ ._document = self });
+    self._timeline = timeline;
+    return timeline;
 }
 
 fn createDocumentFragment(self: *Document, frame: *Frame) !*Node.DocumentFragment {
@@ -728,24 +797,20 @@ fn createNodeIterator(_: *const Document, root: *Node, what_to_show: ?js.Value, 
 }
 
 pub fn evaluate(
-    self: *Document,
+    _: *const Document,
     expression: []const u8,
-    context_node: ?*Node,
+    context_node: *Node,
     resolver: ?js.Value,
     result_type: ?u16,
     result: ?*XPathResult,
     frame: *Frame,
 ) !*XPathResult {
     // resolver/result are no-ops in HTML mode (decision #2).
-    // Null/missing context_node falls back to the document — matches the
-    // polyfill (decision #2). Firefox throws TypeError on a *missing*
-    // arg, but the bridge can't distinguish "missing" from "explicit
-    // null" here, so polyfill parity wins for the ambiguity.
     _ = resolver;
     _ = result;
     return XPathResult.fromExpression(
         expression,
-        context_node orelse self.asNode(),
+        context_node,
         result_type orelse XPathResult.ANY_TYPE,
         frame,
     );
@@ -784,16 +849,8 @@ fn getReadyState(self: *const Document) []const u8 {
 }
 
 pub fn getActiveElement(self: *Document) ?*Element {
-    if (self._active_element) |el| {
-        // A focused element inside a shadow tree is exposed as its outermost
-        // host; one in a detached tree isn't exposed at all.
-        var candidate = el;
-        while (candidate.asNode().containingShadowRoot()) |shadow| {
-            candidate = shadow._host;
-        }
-        if (candidate.asNode().getRootNode(.{}) == self.asNode()) {
-            return candidate;
-        }
+    if (self.focusedHost()) |host| {
+        return host;
     }
 
     // Default to body if it exists
@@ -805,6 +862,23 @@ pub fn getActiveElement(self: *Document) ?*Element {
 
     // Fallback to document element
     return self.getDocumentElement();
+}
+
+/// The focused element itself, inside any shadow tree, where `activeElement`
+/// gives its outermost host. Null when nothing in this document has focus.
+pub fn getFocusedElement(self: *Document) ?*Element {
+    _ = self.focusedHost() orelse return null;
+    return self._active_element;
+}
+
+/// A focused element inside a shadow tree is exposed as its outermost host;
+/// one in a detached tree isn't exposed at all.
+fn focusedHost(self: *Document) ?*Element {
+    var candidate = self._active_element orelse return null;
+    while (candidate.asNode().containingShadowRoot()) |shadow| {
+        candidate = shadow._host;
+    }
+    return if (candidate.asNode().getRootNode(.{}) == self.asNode()) candidate else null;
 }
 
 /// Focus takes part in the cascade (`:focus`, `:focus-within`), so every write
@@ -1002,21 +1076,38 @@ pub fn hitTestVertical(self: *Document, y: f64, frame: *Frame) !?*Element {
 }
 
 fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool, frame: *Frame) !?*Element {
+    const owner = self.asNode().ownerFrame(frame) orelse return null;
+    // The elements whose scroll moves their content, compared with each box
+    // the walk opens. Null: too many to compare, each box is looked up.
+    var scroller_buf: [layout.max_scrollers]layout.Scroller = undefined;
+    const scrollers: ?[]const layout.Scroller = if (owner.page_group.element_scroll_positions.count() == 0) &.{} else layout.scrollers(owner, &scroller_buf);
+    // Most pages scroll no element: their walk has no scroll shift in it,
+    // which every box a recording walk visits would pay for
+    if (scrollers) |list| {
+        if (list.len == 0) {
+            return self.hitWalk(false, list, viewport_x, viewport_y, ignore_x, frame);
+        }
+    }
+    return self.hitWalk(true, scrollers, viewport_x, viewport_y, ignore_x, frame);
+}
+
+fn hitWalk(self: *Document, comptime scrolled: bool, scrollers: ?[]const layout.Scroller, viewport_x: f64, viewport_y: f64, ignore_x: bool, frame: *Frame) !?*Element {
     // DFS in flat-tree order (shadow content inside its host, slotted nodes
     // inside their slot, as layout.zig lays them out); topmost = last visited
-    // element whose rect contains (x, y).
+    // element whose rect contains (x, y) that paints over the others.
     //
     // Positioned boxes and their subtrees paint above the normal flow, in
     // tree order (CSS 2.1 Appendix E, z-index: auto). So a hit there wins
-    // over one in the flow, even one that comes later in the tree. Those
-    // with a negative z-index paint below the flow instead, so they lose to
-    // it. Other z-index values aren't ordered: they count as auto.
+    // over one in the flow, even one that comes later in the tree. One with
+    // a z-index makes a stacking context, ordered by it among its siblings
+    // and above or below the flow: see StyleManager.Stacking.
     //
     // A display:none or inert subtree isn't walked: nothing in it opts out.
     // Neither is one whose band the point is outside of (see
     // StyleManager.HitBands), once a walk has recorded them: `recording`
     // is that walk, which skips nothing but display:none.
-    var topmost: std.EnumArray(StyleManager.HitFacts.PaintLayer, ?*Element) = .initFill(null);
+    var hit: ?*Element = null;
+    var hit_order: StyleManager.PaintOrder = undefined;
 
     const root = self.asNode();
     const owner = root.ownerFrame(frame) orelse return null;
@@ -1043,7 +1134,7 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
     // stack of their own: one is done once an entry of a shallower one pops.
     const Entry = struct { node: *Node, level: u32 };
     var levels: std.ArrayList(HitLevel) = .empty;
-    try levels.append(frame.local_arena, .{ .element = null, .facts = .{}, .row = false, .top = 0, .left = 0, .up = 0 });
+    try levels.append(frame.local_arena, .{ .element = null, .facts = .{}, .row = false, .top = 0, .left = 0, .up = 0, .stacking = &.{} });
     var stack: std.ArrayList(Entry) = .empty;
     try stack.append(frame.local_arena, .{ .node = root, .level = 0 });
 
@@ -1066,6 +1157,9 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
             }
             const facts = style_manager.hitFacts(element);
             const top = layout.boxTopAt(element, facts.position, above.element, above.top, owner);
+            // Where the scroll containers it's in have moved it
+            const shift: layout.Origin = if (scrolled and above.under_scroller) HitLevel.shiftOf(levels.items, level, element, facts, style_manager) else layout.Origin{};
+            const shown_top = top - shift.y;
             if (facts.display_none) {
                 if (recording) {
                     style_manager.setHitBand(element, .none);
@@ -1075,28 +1169,36 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
             // The bands don't know about inert, an attribute nothing else
             // here tracks: recording walks its subtree, for the boxes only.
             const inert = above.inert or element.hasInertAttribute();
-            const layer = facts.layer.under(above.layer);
             if (inert and recording == false) {
                 continue;
             }
             // Recording needs it for every box, a hit only once y is past the top
             const recorded_height: ?f64 = if (recording) layout.boxHeight(element, owner) else null;
-            const band: StyleManager.HitBand = if (recorded_height) |height| .of(top, height) else .none;
+            const band: StyleManager.HitBand = if (recorded_height) |height| .of(shown_top, height) else .none;
             // Unlike display:none, visibility and pointer-events let a child
             // opt back in, so the subtree is still walked. So is a subtree
             // that starts below y: a positioned box in it can sit higher.
             var left: ?f64 = null;
-            if (inert == false and facts.hittable and y >= top and y <= top + (recorded_height orelse layout.boxHeight(element, owner))) {
-                if (ignore_x) {
-                    topmost.set(layer, element);
-                } else {
+            var stacking: ?*const StyleManager.Stacking = null;
+            if (inert == false and facts.hittable and y >= shown_top and y <= shown_top + (recorded_height orelse layout.boxHeight(element, owner))) {
+                var inside = true;
+                if (ignore_x == false) {
                     // only bother calculating the horiziontal position for
                     // elements contained by the vertical band
                     const l = HitLevel.leftOf(levels.items, element, facts, level, owner, frame);
-                    if (x >= l and x <= l + element.boxAxis(frame, .width)) {
-                        topmost.set(layer, element);
-                    }
+                    const shown_left = l - shift.x;
+                    inside = x >= shown_left and x <= shown_left + element.boxAxis(frame, .width);
                     left = l;
+                }
+                // Read for a hit only: most boxes the walk visits aren't
+                if (inside and HitLevel.clippedAt(levels.items, level, element, facts, .{ .x = x, .y = y, .ignore_x = ignore_x }, owner, frame) == false) {
+                    const own = try HitLevel.stackingOf(frame.local_arena, levels.items, level, element, facts, style_manager);
+                    const order = own.order();
+                    if (hit == null or order.covers(hit_order, owner)) {
+                        hit = element;
+                        hit_order = order;
+                    }
+                    stacking = own;
                 }
             }
             if (node.flatFirstChild(frame) == null) {
@@ -1106,6 +1208,7 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
                 }
                 continue;
             }
+            const own_scroll: ?layout.Origin = if (scrolled == false or facts.contents) null else if (scrollers) |list| layout.scrollerIn(list, element) else layout.ownScroll(element, owner);
             try levels.append(frame.local_arena, .{
                 .element = element,
                 .facts = facts,
@@ -1115,7 +1218,9 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
                 .up = level,
                 .band = band,
                 .inert = inert,
-                .layer = layer,
+                .stacking = stacking,
+                .shift = if (own_scroll) |by| shift.plus(by) else shift,
+                .under_scroller = above.under_scroller or own_scroll != null,
             });
             level = @intCast(levels.items.len - 1);
         }
@@ -1133,7 +1238,6 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
         HitLevel.close(&levels, 1, recording, style_manager);
         style_manager.hitBandsRecorded();
     }
-    const hit = topmost.get(.positioned) orelse topmost.get(.flow) orelse topmost.get(.below);
     style_manager.setLastHit(point, hit);
     return hit;
 }
@@ -1151,12 +1255,100 @@ const HitLevel = struct {
     row: bool,
     top: f64,
     left: ?f64,
+    // How far inside it its children start: its left padding
+    content_left: ?f64 = null,
     up: u32, // the level of element's own parent
     cursor: ?Element.LineCursor = null,
     // When recording: element's box and those of its subtree walked so far
     band: StyleManager.HitBand = .none,
     inert: bool = false, // element or an ancestor
-    layer: StyleManager.HitFacts.PaintLayer = .flow, // see hitTestImpl
+    // element's, see stackingOf. Null: not read yet. A pointer, shared with
+    // the parent's when equal: most levels never read it, and a level is
+    // copied for each element with children the walk visits.
+    stacking: ?*const StyleManager.Stacking = null,
+    // How far the scroll containers element and its ancestors are have
+    // moved its in-flow children from where layout puts them (top and left
+    // stay layout's), see shiftOf
+    shift: layout.Origin = .{},
+    // element or an ancestor is a scroll container that has scrolled: below
+    // none, nothing has moved and no shift is read
+    under_scroller: bool = false,
+    // childrenClipped's answer. Null: not read yet, like stacking.
+    clipped: ?bool = null,
+
+    // The level of the box whose content holds `element`, `index` its
+    // parent's level: what clips it and what its scroll moves it with. Null
+    // when nothing does: a fixed box escapes every ancestor, an absolute one
+    // those below its containing block (CSS Overflow 3 §3).
+    fn placingLevel(levels: []const HitLevel, index: u32, element: *Element, facts: StyleManager.HitFacts, style_manager: *StyleManager) ?u32 {
+        switch (facts.position) {
+            .fixed => return null,
+            .absolute => {
+                const base = style_manager.containingBlock(element) orelse return null;
+                var i = index;
+                while (levels[i].element != base) : (i = levels[i].up) {
+                    if (i == 0) {
+                        return null;
+                    }
+                }
+                return i;
+            },
+            .static, .relative, .sticky => return index,
+        }
+    }
+
+    // How far the scroll containers `element` is in have moved it, `index`
+    // its parent's level
+    fn shiftOf(levels: []const HitLevel, index: u32, element: *Element, facts: StyleManager.HitFacts, style_manager: *StyleManager) layout.Origin {
+        const placing = placingLevel(levels, index, element, facts, style_manager) orelse return .{};
+        return levels[placing].shift;
+    }
+
+    const Point = struct { x: f64, y: f64, ignore_x: bool };
+
+    // Whether `element`, `index` its parent's level, is cut off at `point` by
+    // an ancestor that clips its overflow (overflow other than visible).
+    fn clippedAt(levels: []HitLevel, index: u32, element: *Element, facts: StyleManager.HitFacts, point: Point, owner: *Frame, frame: *Frame) bool {
+        const placing = placingLevel(levels, index, element, facts, &owner._style_manager) orelse return false;
+        return childrenClipped(levels, placing, point, owner, frame);
+    }
+
+    // Whether the in-flow children of the element at `index` are cut off at
+    // `point`: by it, or by what cuts it off.
+    fn childrenClipped(levels: []HitLevel, index: u32, point: Point, owner: *Frame, frame: *Frame) bool {
+        const level = &levels[index];
+        const element = level.element orelse return false;
+        if (level.clipped) |clipped| {
+            return clipped;
+        }
+        const clipped = clippedAt(levels, level.up, element, level.facts, point, owner, frame) or
+            (level.facts.contents == false and element.isRootContainer() == false and clipsOut(levels, index, point, owner, frame));
+        level.clipped = clipped;
+        return clipped;
+    }
+
+    // The point is outside the box at `index`, where its scroll containers
+    // show it, on an axis it clips. A box
+    // holding the point clips nothing away from it, and most do: their
+    // overflow isn't read.
+    fn clipsOut(levels: []HitLevel, index: u32, point: Point, owner: *Frame, frame: *Frame) bool {
+        const level = &levels[index];
+        const element = level.element.?;
+        // Where the scroll containers above it have moved it: level.shift
+        // also counts its own scroll, which moves only its children
+        const moved = if (level.facts.contents) level.shift else level.shift.minus(layout.ownScroll(element, owner));
+        const top = level.top - moved.y;
+        const y_out = point.y < top or point.y > top + layout.boxHeight(element, owner);
+        const x_out = if (point.ignore_x) false else blk: {
+            const left = leftOfLevel(levels, index, owner, frame) - moved.x;
+            break :blk point.x < left or point.x > left + element.boxAxis(frame, .width);
+        };
+        if (y_out == false and x_out == false) {
+            return false;
+        }
+        const axes = owner._style_manager.overflowClipAxes(element);
+        return (axes.y and y_out) or (axes.x and x_out);
+    }
 
     // Drops the levels from `keep` up: their subtrees are walked. When
     // recording, each one's band is final, and part of its parent's.
@@ -1170,6 +1362,36 @@ const HitLevel = struct {
             style_manager.setHitBand(done.element.?, done.band);
             levels.items[done.up].band.add(done.band);
         }
+    }
+
+    // `element`'s Stacking, `index` its parent's level. Fills in those of
+    // the levels above it, so each box's z-index is read once per walk, and
+    // only above a hit.
+    fn stackingOf(allocator: Allocator, levels: []HitLevel, index: u32, element: *Element, facts: StyleManager.HitFacts, style_manager: *StyleManager) !*const StyleManager.Stacking {
+        // The open levels are the chain from the document (whose stacking
+        // is set) down to `index`
+        var i = index;
+        while (levels[i].stacking == null) {
+            i -= 1;
+        }
+        while (i < index) {
+            i += 1;
+            if (comptime lp.IS_DEBUG) {
+                std.debug.assert(levels[i].up == i - 1);
+            }
+            levels[i].stacking = try stackingUnder(allocator, levels[i - 1].stacking.?, levels[i].element.?, levels[i].facts, style_manager);
+        }
+        return stackingUnder(allocator, levels[index].stacking.?, element, facts, style_manager);
+    }
+
+    fn stackingUnder(allocator: Allocator, above: *const StyleManager.Stacking, element: *Element, facts: StyleManager.HitFacts, style_manager: *StyleManager) !*const StyleManager.Stacking {
+        const own: StyleManager.Stacking = try .of(allocator, above.*, element, facts, style_manager);
+        if (std.meta.eql(own, above.*)) {
+            return above;
+        }
+        const stacking = try allocator.create(StyleManager.Stacking);
+        stacking.* = own;
+        return stacking;
     }
 
     // `element`'s left in document coordinates, as Element.horizontalPosition
@@ -1192,8 +1414,18 @@ const HitLevel = struct {
             },
         }
 
+        if (facts.contents == false) {
+            // The walk already knows it has a box
+            x += layout.marginOn(element, .left, owner);
+        }
+
         const level = &levels[index];
         const parent = level.element orelse return x;
+        x += level.content_left orelse blk: {
+            const start = layout.contentStart(parent, .width, owner);
+            level.content_left = start;
+            break :blk start;
+        };
         if (level.facts.grid and facts.position != .absolute and facts.position != .fixed) {
             // StyleManager.gridOf: in one of its parent's columns
             return x + layout.gridItemLeft(element, parent, owner) + leftOfLevel(levels, index, owner, frame);
@@ -1203,10 +1435,13 @@ const HitLevel = struct {
             .absolute, .fixed => .line,
             .static, .sticky, .relative => if (level.row) .row else switch (facts.line) {
                 .cell => .row,
-                .block => null,
+                .block, .float => null,
                 .line => .line,
             },
         };
+        if (line_mode == null and facts.line == .float) {
+            x += layout.floatLeft(element, parent, owner);
+        }
         if (line_mode) |mode| {
             if (level.cursor == null) {
                 level.cursor = .init(parent.asNode(), mode, frame);
@@ -1640,7 +1875,7 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
         // Erase all event listeners and handlers of the document
         try frame._event_manager.removeShadowIncludingDescendants(call_frame.local_arena, doc_node);
         if (frame.document == self) {
-            frame.page.event_listeners.removeTarget(frame.window.asEventTarget());
+            frame.page_group.event_listeners.removeTarget(frame.window.asEventTarget());
         }
     }
 
@@ -1760,13 +1995,7 @@ fn getChildElementCount(self: *Document) u32 {
 }
 
 fn getAdoptedStyleSheets(self: *Document, frame: *Frame) !js.Object.Global {
-    if (self._adopted_style_sheets) |ass| {
-        return ass;
-    }
-    const js_arr = frame.js.local.?.newArray(0);
-    const js_obj = js_arr.toObject();
-    self._adopted_style_sheets = try js_obj.persist();
-    return self._adopted_style_sheets.?;
+    return self._adopted_style_sheets.get(frame);
 }
 
 fn getFullscreenElement(_: *const Document) ?*Element {
@@ -1791,16 +2020,15 @@ fn queryCommandEnabled(self: *Document, command: []const u8) bool {
     return exec_command.isEnabled(self, command);
 }
 
-fn queryCommandIndeterm(_: *const Document, _: []const u8) bool {
-    // No supported command is ever indeterminate.
-    return false;
+fn queryCommandIndeterm(self: *Document, command: []const u8) bool {
+    return exec_command.queryIndeterm(self, command);
 }
 
-fn queryCommandState(self: *const Document, command: []const u8) bool {
+fn queryCommandState(self: *Document, command: []const u8) bool {
     return exec_command.queryState(self, command);
 }
 
-fn queryCommandValue(self: *const Document, command: []const u8) []const u8 {
+fn queryCommandValue(self: *Document, command: []const u8) []const u8 {
     return exec_command.queryValue(self, command);
 }
 
@@ -1818,12 +2046,12 @@ fn hasFocus(self: *Document) bool {
         const active = candidate.document._active_element orelse return false;
         const iframe = active.is(Element.Html.IFrame) orelse return false;
         const window = iframe._window orelse return false;
-        candidate = window._frame;
+        candidate = window._frame.get() orelse return false;
     }
 }
 
-fn setAdoptedStyleSheets(self: *Document, sheets: js.Object) !void {
-    self._adopted_style_sheets = try sheets.persist();
+fn setAdoptedStyleSheets(self: *Document, sheets: []const *CSSStyleSheet, frame: *Frame) !void {
+    return self._adopted_style_sheets.set(sheets, self, frame);
 }
 
 // Validates that nodes can be inserted into a Document, respecting Document constraints:
@@ -2192,12 +2420,13 @@ pub const JsApi = struct {
     pub const documentURI = bridge.accessor(Document.getURL, null, .{});
     pub const documentElement = bridge.accessor(Document.getDocumentElement, null, .{});
     pub const scrollingElement = bridge.accessor(Document.getDocumentElement, null, .{});
-    pub const children = bridge.accessor(Document.getChildren, null, .{});
+    pub const children = bridge.accessor(Document.getChildren, null, .{ .cache = .{ .private = "children" } });
     pub const readyState = bridge.accessor(Document.getReadyState, null, .{});
     pub const implementation = bridge.accessor(Document.getImplementation, null, .{});
     pub const activeElement = bridge.accessor(Document.getActiveElement, null, .{});
     pub const styleSheets = bridge.accessor(Document.getStyleSheets, null, .{});
     pub const fonts = bridge.accessor(Document.getFonts, null, .{});
+    pub const timeline = bridge.accessor(Document.getTimeline, null, .{});
     pub const modelContext = bridge.accessor(Document.getModelContext, null, .{});
     pub const contentType = bridge.accessor(Document.getContentType, null, .{});
     pub const domain = bridge.accessor(Document.getDomain, Document.setDomain, .{});
@@ -2276,16 +2505,16 @@ pub const JsApi = struct {
     pub const head = bridge.accessor(Document.getHead, null, .{});
     pub const body = bridge.accessor(Document.getBody, Document.setBody, .{ .ce_reactions = true });
     pub const title = bridge.accessor(Document.getTitle, Document.setTitle, .{ .ce_reactions = true });
-    pub const images = bridge.accessor(Document.getImages, null, .{});
-    pub const scripts = bridge.accessor(Document.getScripts, null, .{});
-    pub const links = bridge.accessor(Document.getLinks, null, .{});
-    pub const anchors = bridge.accessor(Document.getAnchors, null, .{});
-    pub const forms = bridge.accessor(Document.getForms, null, .{});
-    pub const embeds = bridge.accessor(Document.getEmbeds, null, .{});
-    pub const applets = bridge.accessor(Document.getApplets, null, .{});
-    pub const plugins = bridge.accessor(Document.getEmbeds, null, .{});
+    pub const images = bridge.accessor(Document.getImages, null, .{ .cache = .{ .private = "document_images" } });
+    pub const scripts = bridge.accessor(Document.getScripts, null, .{ .cache = .{ .private = "document_scripts" } });
+    pub const links = bridge.accessor(Document.getLinks, null, .{ .cache = .{ .private = "document_links" } });
+    pub const anchors = bridge.accessor(Document.getAnchors, null, .{ .cache = .{ .private = "document_anchors" } });
+    pub const forms = bridge.accessor(Document.getForms, null, .{ .cache = .{ .private = "document_forms" } });
+    pub const embeds = bridge.accessor(Document.getEmbeds, null, .{ .cache = .{ .private = "document_embeds" } });
+    pub const applets = bridge.accessor(Document.getApplets, null, .{ .cache = .{ .private = "document_applets" } });
+    pub const plugins = bridge.accessor(Document.getEmbeds, null, .{ .cache = .{ .private = "document_embeds" } });
     pub const currentScript = bridge.accessor(Document.getCurrentScript, null, .{});
-    pub const all = bridge.accessor(Document.getAll, null, .{});
+    pub const all = bridge.accessor(Document.getAll, null, .{ .cache = .{ .private = "document_all" } });
 
     pub const doctype = bridge.accessor(Document.getDocType, null, .{});
     pub const firstElementChild = bridge.accessor(Document.getFirstElementChild, null, .{});

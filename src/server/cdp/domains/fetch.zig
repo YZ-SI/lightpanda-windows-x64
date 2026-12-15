@@ -258,6 +258,23 @@ fn pausedTransfer(client: *HttpClient, transfer_id: u32) ?*HttpClient.Transfer {
     };
 }
 
+// The session that enabled Fetch detached or disabled it. Like Chrome, each
+// request it paused goes on as if it had never been intercepted. Fetch is
+// already off, so none of them pauses again here.
+pub fn releaseIntercepts(target: *CDP.Target) void {
+    const client = &target.cdp.browser.http_client;
+    while (target.intercept_state.waiting.pop()) |entry| {
+        const transfer = pausedTransfer(client, entry.value) orelse continue;
+        const released = switch (transfer.state.parked) {
+            .intercept_request => client.continueIntercepted(transfer),
+            .intercept_response => client.continueInterceptedResponse(transfer),
+            .intercept_auth => client.cancelAuthChallenge(transfer),
+            .cors, .robots => unreachable,
+        };
+        released catch |err| log.err(.cdp, "release intercept", .{ .id = entry.value, .err = err });
+    }
+}
+
 fn continueResponse(cmd: *CDP.Command) !void {
     const target = try cmd.target();
     const params = (try cmd.params(struct {
@@ -422,29 +439,14 @@ fn continueWithAuth(cmd: *CDP.Command) !void {
         .response = params.authChallengeResponse.response,
     });
 
-    if (params.authChallengeResponse.response != .ProvideCredentials) {
-        // Like Chrome: give up on the challenge and let the page see the
-        // 401/407 that raised it.
-        try client.cancelAuthChallenge(transfer);
-        return cmd.sendResult(null, .{});
-    }
-
-    {
-        // The transfer is still parked here; if building the credentials
-        // fails, release it. Scoped so the errdefer does NOT cover
-        // continueTransfer (which owns its failures).
-        errdefer transfer.abortAuthChallenge();
-        transfer.updateCredentials(try transfer.arena.allocator().printSentinel(
-            "{s}:{s}",
-            .{
-                params.authChallengeResponse.username,
-                params.authChallengeResponse.password,
-            },
-            0,
-        ));
-    }
-
-    try client.continueTransfer(transfer);
+    // Like Chrome, Default and CancelAuth give up on the challenge and let
+    // the page see the 401/407 that raised it.
+    const response = params.authChallengeResponse;
+    const credentials: ?http.AuthCredentials = if (response.response == .ProvideCredentials)
+        .{ .username = response.username, .password = response.password }
+    else
+        null;
+    try client.answerAuthChallenge(transfer, credentials);
     return cmd.sendResult(null, .{});
 }
 
@@ -707,6 +709,7 @@ pub const InterceptState = struct {
             .script, .worker => .Script,
             .stylesheet => .Stylesheet,
             .image => .Image,
+            .audio, .video => .Media,
             .text_track => .TextTrack,
             .beacon => .Ping,
             .download => .Other,
@@ -779,7 +782,7 @@ test "cdp.Fetch: interception events belong to the enabling session" {
         .target_id = "TID-000000000B".*,
     });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);
 
     try ctx.processMessage(.{
         .id = 1,
@@ -1479,6 +1482,44 @@ test "cdp.Fetch: closing the browser context releases a response-stage pause" {
     try testing.expectEqual(false, probe.done);
 }
 
+// Like Chrome: once the session that enabled Fetch detaches or disables it, a
+// request paused at either stage goes on as if it had never been intercepted.
+fn expectPauseReleasedBy(command: anytype) !void {
+    for ([_][]const u8{ "Request", "Response" }) |stage| {
+        var ctx = try testing.context();
+        defer ctx.deinit();
+        const bc = try ctx.loadBrowserContext(.{ .id = "BID-RP", .session_id = "SID-RP" });
+        try ctx.processMessage(.{
+            .id = 1,
+            .method = "Fetch.enable",
+            .params = .{ .patterns = .{.{ .urlPattern = "*", .requestStage = stage }} },
+        });
+        try ctx.expectSentResult(null, .{ .id = 1 });
+
+        var probe: ResponseStageProbe = .{};
+        defer probe.deinit();
+        try probe.start(bc, "http://127.0.0.1:9582/xhr");
+        try ResponseStageProbe.tickUntilPaused(bc, 1);
+        try ctx.expectSentEvent("Fetch.requestPaused", .{ .requestId = "INT-0000000001" }, .{ .session_id = "SID-RP" });
+
+        try ctx.processMessage(command);
+        try ctx.expectSentResult(null, .{ .id = 2 });
+
+        try probe.tickUntilSettled(bc);
+        try testing.expectEqual(null, probe.err);
+        try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
+        try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    }
+}
+
+test "cdp.Fetch: detaching the session that enabled Fetch releases its paused requests" {
+    try expectPauseReleasedBy(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-RP" } });
+}
+
+test "cdp.Fetch: Fetch.disable releases the paused requests" {
+    try expectPauseReleasedBy(.{ .id = 2, .method = "Fetch.disable" });
+}
+
 fn enableAuthHandling(ctx: anytype) !void {
     try ctx.processMessage(.{
         .id = 1,
@@ -1519,7 +1560,7 @@ test "cdp.Fetch: a 401 without WWW-Authenticate is delivered, not an auth challe
     try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
 }
 
-fn expectAuthDeclinedDeliversResponse(response: []const u8) !void {
+fn expectAuthDeclinedDeliversResponse(decline: anytype) !void {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-AU", .session_id = "SID-AU" });
@@ -1537,14 +1578,11 @@ fn expectAuthDeclinedDeliversResponse(response: []const u8) !void {
     try ctx.expectSentEvent("Fetch.authRequired", .{
         .requestId = "INT-0000000002",
         .request = .{ .url = "http://127.0.0.1:9582/xhr/401" },
-        .authChallenge = .{ .source = "Server", .scheme = "basic" },
+        .authChallenge = .{ .source = "Server", .scheme = "basic", .realm = "test" },
     }, .{ .session_id = "SID-AU" });
     try testing.expectEqual(false, probe.done);
 
-    try ctx.processMessage(.{ .id = 3, .method = "Fetch.continueWithAuth", .params = .{
-        .requestId = "INT-0000000002",
-        .authChallengeResponse = .{ .response = response },
-    } });
+    try ctx.processMessage(decline);
     try ctx.expectSentResult(null, .{ .id = 3 });
 
     // Like Chrome, declining the challenge delivers the original response.
@@ -1557,11 +1595,21 @@ fn expectAuthDeclinedDeliversResponse(response: []const u8) !void {
 }
 
 test "cdp.Fetch: continueWithAuth Default delivers the 401" {
-    try expectAuthDeclinedDeliversResponse("Default");
+    try expectAuthDeclinedDeliversResponse(.{ .id = 3, .method = "Fetch.continueWithAuth", .params = .{
+        .requestId = "INT-0000000002",
+        .authChallengeResponse = .{ .response = "Default" },
+    } });
 }
 
 test "cdp.Fetch: continueWithAuth CancelAuth delivers the 401" {
-    try expectAuthDeclinedDeliversResponse("CancelAuth");
+    try expectAuthDeclinedDeliversResponse(.{ .id = 3, .method = "Fetch.continueWithAuth", .params = .{
+        .requestId = "INT-0000000002",
+        .authChallengeResponse = .{ .response = "CancelAuth" },
+    } });
+}
+
+test "cdp.Fetch: detaching the session that enabled Fetch declines its auth challenges" {
+    try expectAuthDeclinedDeliversResponse(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AU" } });
 }
 
 test "cdp.Fetch: continueWithAuth ProvideCredentials retries, a declined retry delivers the 401" {
@@ -1626,7 +1674,7 @@ fn expectAuthThenRedirect(url: [:0]const u8, source: []const u8, expected: []con
     try ResponseStageProbe.tickUntilPaused(bc, 1);
     try ctx.expectSentEvent("Fetch.authRequired", .{
         .requestId = "INT-0000000002",
-        .authChallenge = .{ .source = source },
+        .authChallenge = .{ .source = source, .realm = "test" },
     }, .{ .session_id = "SID-AU" });
 
     try ctx.processMessage(.{ .id = 3, .method = "Fetch.continueWithAuth", .params = .{
@@ -1651,6 +1699,97 @@ test "cdp.Fetch: continueWithAuth server credentials follow a same-origin redire
     // /echo-authorization up front.
     try expectAuthThenRedirect("http://127.0.0.1:9582/auth/server/same", "Server", "Basic dTpw");
     try expectAuthThenRedirect("http://127.0.0.1:9582/auth/server/cross", "Server", "NONE");
+}
+
+test "cdp.Fetch: continueRequest headers don't change the CORS preflight" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-CP", .session_id = "SID-CP" });
+    const client = &bc.cdp.browser.http_client;
+    const page = try bc.session.createPage();
+
+    try ctx.processMessage(.{ .id = 1, .method = "Fetch.enable" });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+
+    // The preflight of /echo_headers only allows x-hop. Each case has its own
+    // origin, so a preflight cached by one isn't used by another.
+    const Case = struct {
+        origin: []const u8,
+        author: ?[:0]const u8,
+        client: []const http.Header,
+        preflight: bool,
+        allowed: bool,
+    };
+    const cases = [_]Case{
+        // resent by the client
+        .{ .origin = "http://resent.test", .author = "x-other", .client = &.{.{ .name = "x-other", .value = "1" }}, .preflight = true, .allowed = false },
+        .{ .origin = "http://resent-allowed.test", .author = "x-hop", .client = &.{.{ .name = "x-hop", .value = "1" }}, .preflight = true, .allowed = true },
+        // removed by the client
+        .{ .origin = "http://removed.test", .author = "x-other", .client = &.{}, .preflight = true, .allowed = false },
+        // added by the client
+        .{ .origin = "http://added.test", .author = null, .client = &.{.{ .name = "x-client", .value = "1" }}, .preflight = false, .allowed = true },
+        .{ .origin = "http://both.test", .author = "x-hop", .client = &.{ .{ .name = "x-hop", .value = "1" }, .{ .name = "x-client", .value = "1" } }, .preflight = true, .allowed = true },
+    };
+
+    var pauses: u32 = 0;
+    var buf: [14]u8 = undefined;
+    for (cases) |case| {
+        var probe: ResponseStageProbe = .{};
+        defer probe.deinit();
+
+        const transfer = try client.newRequest(.{
+            .frame_id = page.frame_id,
+            .loader_id = 7,
+            .method = .GET,
+            .url = "http://localhost:9582/echo_headers",
+            .origin = case.origin,
+            .credentials_mode = .omit,
+            .request_mode = .cors,
+            .resource_type = .fetch,
+            .notification = bc.session.notification,
+            .ctx = &probe,
+            .header_callback = ResponseStageProbe.headerCallback,
+            .done_callback = ResponseStageProbe.doneCallback,
+            .error_callback = ResponseStageProbe.errorCallback,
+            .shutdown_callback = HttpClient.noopShutdown,
+        }, null);
+        {
+            errdefer transfer.deinit();
+            if (case.author) |name| {
+                try transfer.setHeader(name, "1", .{ .source = .author });
+            }
+        }
+        try transfer.submit();
+        try ResponseStageProbe.tickUntilPaused(bc, 1);
+
+        pauses += 1;
+        try ctx.processMessage(.{ .id = 2, .method = "Fetch.continueRequest", .params = .{
+            .requestId = try std.mem.print(&buf, "INT-{d:0>10}", .{pauses}),
+            .headers = case.client,
+        } });
+
+        // The preflight is paused too. An unexpected one would stay paused,
+        // and the request would never settle.
+        if (case.preflight) {
+            try ResponseStageProbe.tickUntilPaused(bc, 1);
+            pauses += 1;
+            try ctx.processMessage(.{ .id = 3, .method = "Fetch.continueRequest", .params = .{
+                .requestId = try std.mem.print(&buf, "INT-{d:0>10}", .{pauses}),
+            } });
+        }
+        try probe.tickUntilSettled(bc);
+
+        if (!case.allowed) {
+            try testing.expectEqual(error.CorsBlocked, probe.err.?);
+            continue;
+        }
+        // The request still goes out with the client's headers.
+        try testing.expectEqual(null, probe.err);
+        try testing.expectEqual(200, probe.status);
+        for (case.client) |hdr| {
+            try testing.expect(std.mem.find(u8, probe.body.items, hdr.name) != null);
+        }
+    }
 }
 
 test "cdp.Fetch: continueWithAuth on a request-stage pause is rejected and keeps the pause" {

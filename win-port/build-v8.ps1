@@ -18,7 +18,7 @@ $wrapper = (Resolve-Path -LiteralPath $ZigV8Source).Path
 $depot = (Resolve-Path -LiteralPath $DepotTools).Path
 $gnExe = (Resolve-Path -LiteralPath $Gn).Path
 $ninjaExe = (Resolve-Path -LiteralPath $Ninja).Path
-$pythonExe = (Get-Command $Python -CommandType Application -ErrorAction Stop).Source
+$pythonExe = (Get-Command $Python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 
 foreach ($checkout in @(
     @{ Path = $source; Commit = $pins.v8.commit }
@@ -62,7 +62,7 @@ try {
         }
         $gitShim = Join-Path $depot 'git.bat'
         if (-not (Test-Path -LiteralPath $gitShim)) {
-            $gitExe = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+            $gitExe = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
             Write-BuildInput $gitShim ('@echo off' + "`r`n" + '"' + $gitExe + '" -c core.autocrlf=false -c core.longpaths=true %*' + "`r`n")
         }
         $gclientConfig = @"

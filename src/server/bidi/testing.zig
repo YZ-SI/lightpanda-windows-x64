@@ -37,6 +37,8 @@ pub const expectEqual = base.expectEqual;
 pub const expectError = base.expectError;
 pub const expectLog = base.expectLog;
 pub const silenceLog = base.silenceLog;
+pub const tmpPath = base.tmpPath;
+pub const writeTmpFile = base.writeTmpFile;
 
 // Where the test http server serves src/browser/tests from.
 pub const test_server = "http://127.0.0.1:9582/src/browser/tests/";
@@ -84,7 +86,7 @@ pub const TestContext = struct {
             // get a compile error, so no big deal.
             break :blk msg;
         };
-        return self.bidi().onMessage(payload);
+        return self.bidi().processMessage(payload);
     }
 
     // Starts the session every command outside the session module needs.
@@ -232,7 +234,8 @@ pub const TestContext = struct {
         }
     }
 
-    fn read(self: *TestContext) !void {
+    // Reads what was sent so far into `received`.
+    pub fn read(self: *TestContext) !void {
         while (true) {
             const n = sys_net.readSocket(self.socket, self.read_buf[self.read_at..]) catch |err| switch (err) {
                 error.WouldBlock => return,

@@ -86,12 +86,7 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
         eventsEnabled: ?bool = null,
     })) orelse return error.InvalidParams;
 
-    if (params.browserContextId) |browser_context_id| {
-        const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-        if (std.mem.eql(u8, browser_context_id, bc.id) == false) {
-            return error.UnknownBrowserContextId;
-        }
-    }
+    try validBrowserContext(cmd, params.browserContextId);
 
     const events_enabled = params.eventsEnabled orelse false;
 
@@ -205,17 +200,26 @@ fn grantPermissions(cmd: *CDP.Command) !void {
     if (params.origin) |v| {
         log.debug(.not_implemented, "Browser.grantPermissions", .{ .param = "origin", .value = v });
     }
-    if (params.browserContextId) |v| {
-        log.debug(.not_implemented, "Browser.grantPermissions", .{ .param = "browserContextId", .value = v });
-    }
+    try validBrowserContext(cmd, params.browserContextId);
 
     const browser = &cmd.cdp.browser;
     for (params.permissions) |name| {
-        try browser.setPermission(name, .granted);
+        // The rest are named like their web permission (geolocation, notifications)
+        for (web_permissions.get(name) orelse &.{name}) |web_name| {
+            try browser.setPermission(web_name, .granted);
+        }
     }
 
     return cmd.sendResult(null, .{});
 }
+
+// Browser.grantPermissions takes PermissionType names, which the Browser stores
+// as the web permissions pages ask for. Playwright and Puppeteer grant
+// clipboard-read as clipboardReadWrite.
+const web_permissions = std.StaticStringMap([]const []const u8).initComptime(.{
+    .{ "clipboardReadWrite", &.{ "clipboard-read", "clipboard-write" } },
+    .{ "clipboardSanitizedWrite", &.{"clipboard-write"} },
+});
 
 // Set a single permission to an explicit state ("granted", "denied" or
 // "prompt"), reflected by navigator.permissions.query().
@@ -230,9 +234,7 @@ fn setPermission(cmd: *CDP.Command) !void {
     if (params.origin) |v| {
         log.debug(.not_implemented, "Browser.setPermission", .{ .param = "origin", .value = v });
     }
-    if (params.browserContextId) |v| {
-        log.debug(.not_implemented, "Browser.setPermission", .{ .param = "browserContextId", .value = v });
-    }
+    try validBrowserContext(cmd, params.browserContextId);
 
     const state = std.meta.stringToEnum(PermissionState, params.setting) orelse {
         return error.InvalidPermissionSetting;
@@ -244,8 +246,17 @@ fn setPermission(cmd: *CDP.Command) !void {
 // Clear all granted permissions; navigator.permissions.query() falls back to
 // the default "prompt".
 fn resetPermissions(cmd: *CDP.Command) !void {
+    if (try cmd.params(struct { browserContextId: ?[]const u8 = null })) |params| {
+        try validBrowserContext(cmd, params.browserContextId);
+    }
     cmd.cdp.browser.clearPermissions();
     return cmd.sendResult(null, .{});
+}
+
+fn validBrowserContext(cmd: *const CDP.Command, context_id: ?[]const u8) !void {
+    const browser_context_id = context_id orelse return;
+    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    if (std.mem.eql(u8, browser_context_id, bc.id) == false) return error.UnknownBrowserContextId;
 }
 
 const testing = @import("../testing.zig");
@@ -315,6 +326,17 @@ test "cdp.browser: grant/set/reset permissions reach navigator.permissions" {
     try testing.expectEqual(.granted, browser.permissions.get("geolocation").?);
     try testing.expectEqual(.granted, browser.permissions.get("notifications").?);
 
+    // PermissionType names differing from the web permission are stored as it
+    try ctx.processMessage(.{
+        .id = 43,
+        .method = "Browser.grantPermissions",
+        .params = .{ .permissions = &[_][]const u8{"clipboardReadWrite"} },
+    });
+    try ctx.expectSentResult(null, .{ .id = 43, .session_id = null });
+    try testing.expectEqual(.granted, browser.permissions.get("clipboard-read").?);
+    try testing.expectEqual(.granted, browser.permissions.get("clipboard-write").?);
+    try testing.expectEqual(null, browser.permissions.get("clipboardReadWrite"));
+
     // setPermission: override a single permission to an explicit state.
     try ctx.processMessage(.{
         .id = 41,
@@ -331,6 +353,34 @@ test "cdp.browser: grant/set/reset permissions reach navigator.permissions" {
     });
     try ctx.expectSentResult(null, .{ .id = 42, .session_id = null });
     try testing.expectEqual(@as(usize, 0), browser.permissions.count());
+}
+
+test "cdp.browser: permission commands reject unknown contexts" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-PERM" });
+    const browser = bc.session.browser;
+    try browser.setPermission("geolocation", .denied);
+
+    const unknown = "BID-UNKNOWN";
+    inline for (.{
+        .{ "Browser.grantPermissions", .{ .permissions = &[_][]const u8{"geolocation"}, .browserContextId = unknown } },
+        .{ "Browser.setPermission", .{ .permission = .{ .name = "geolocation" }, .setting = "granted", .browserContextId = unknown } },
+        .{ "Browser.resetPermissions", .{ .browserContextId = unknown } },
+    }, 1..) |command, message_id| {
+        try ctx.processMessage(.{ .id = message_id, .method = command[0], .params = command[1] });
+        try ctx.expectSentError(-31998, "UnknownBrowserContextId", .{ .id = message_id });
+        try testing.expectEqual(@as(?PermissionState, .denied), browser.permissions.get("geolocation"));
+    }
+
+    try ctx.processMessage(.{
+        .id = 4,
+        .method = "Browser.resetPermissions",
+        .params = .{ .browserContextId = "BID-PERM" },
+    });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try testing.expectEqual(null, browser.permissions.get("geolocation"));
 }
 
 test "cdp.browser: disposing a context clears its permission overrides" {

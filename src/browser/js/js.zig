@@ -35,6 +35,8 @@ pub const Origin = @import("Origin.zig");
 pub const Identity = @import("Identity.zig");
 pub const Context = @import("Context.zig");
 pub const Execution = @import("Execution.zig");
+pub const FrameHandle = @import("handle.zig").FrameHandle;
+pub const ExecutionHandle = @import("handle.zig").ExecutionHandle;
 pub const Local = @import("Local.zig");
 pub const TaggedOpaque = @import("TaggedOpaque.zig");
 pub const Inspector = @import("Inspector.zig");
@@ -51,6 +53,7 @@ pub const Array = @import("Array.zig");
 pub const String = @import("String.zig");
 pub const Object = @import("Object.zig");
 pub const TryCatch = @import("TryCatch.zig");
+pub const Thrown = @import("Thrown.zig");
 pub const Function = @import("Function.zig");
 pub const Promise = @import("Promise.zig");
 pub const RegExp = @import("RegExp.zig");
@@ -145,7 +148,7 @@ pub fn newTrackedSlot(ctx: *Context, handle: anytype) !*GlobalSlot {
     var global: v8.Global = undefined;
     v8.v8__Global__New(ctx.isolate.handle, handle, &global);
     errdefer v8.v8__Global__Reset(&global);
-    return ctx.page.globals.track(global);
+    return ctx.page.group.globals.track(global);
 }
 
 // If a function returns a []i32, should that map to a plain-old
@@ -526,6 +529,37 @@ pub fn simpleZigValueToJs(isolate: Isolate, value: anytype, comptime fail: bool,
 // marker interface
 pub const Undefined = struct {};
 
+// zig -> js without identity tracking. Should only be used with great care, as
+// correctness requires that nothing in the WebAPI depends on identity.
+// Requires that the type's JsApi.Meta be flagged with `optional_identity` just
+// as extra precaution. When enabled, the entry isn't inserted into the
+// identity_map and isn't turned into a v8.Global.
+// An `empty_with_no_proto` type has no Zig instance at all: the JS object has
+// no internal field to point at one. Return `.fresh` instead of `wrap(ptr)`.
+// A type flagged `shared_instance` may wrap the same pointer more than once,
+// each call getting its own JS object.
+pub fn NoIdentity(comptime T: type) type {
+    return struct {
+        ptr: if (@hasDecl(T.JsApi.Meta, "empty_with_no_proto")) void else *T,
+
+        pub const NoIdentityOf = T;
+
+        comptime {
+            // safety, to make sure someone doesn't return a NoIdentity
+            // thoughtlessly.
+            if (!@hasDecl(T.JsApi.Meta, "optional_identity")) {
+                @compileError(@typeName(T) ++ ": js.NoIdentity needs JsApi.Meta.optional_identity");
+            }
+        }
+
+        pub fn wrap(ptr: *T) @This() {
+            return .{ .ptr = ptr };
+        }
+
+        pub const fresh: @This() = .{ .ptr = {} };
+    };
+}
+
 // These are here, and not in Inspector.zig, because Inspector.zig isn't always
 // included (e.g. in the wpt build).
 
@@ -671,7 +705,7 @@ test "js: a string longer than V8 accepts fails with RangeError instead of crash
         try testing.expectError(error.InvalidStringLength, local.zigValueToJs(str, .{}));
         try testing.expectError(error.InvalidStringLength, local.zigValueToJs(String.OneByte{ .bytes = str }, .{}));
         try testing.expectError(error.InvalidStringLength, local.parseJSON(str));
-        try testing.expectError(error.InvalidStringLength, local.compile(str, null));
+        try testing.expectError(error.InvalidStringLength, local.compile(str, null, .{}));
 
         var state = State{ .len = len };
         const res = try driver_fn.call([]const u8, .{local.newCallback(State.text, &state)});
@@ -700,20 +734,20 @@ fn backingStoreRefs(handle: *const v8.Value) i64 {
 const testing = @import("../../testing.zig");
 
 // Every finalizable instance of Zig gets 1 FinalizerCallback registered in the
-// Page. This is to ensure that, if v8 doesn't finalize the value, we can
-// release on Page teardown.
+// PageGroup. This is to ensure that, if v8 doesn't finalize the value, we can
+// release on PageGroup teardown.
 pub const FinalizerCallback = struct {
     identity_key: usize,
     finalizer_ptr_id: usize,
-    release_ref: *const fn (ptr_id: usize, page: *Page) void,
+    release_ref: *const fn (ptr_id: usize, group: *PageGroup) void,
 
     // Linked list of Identities referencing this FC.
     identities: ?*FinalizerCallback.Identity = null,
     // Count of active identities (for knowing when to clean up FC).
     identity_count: u8 = 0,
 
-    const Page = @import("../Page.zig");
     const Browser = @import("../Browser.zig");
+    const PageGroup = @import("../PageGroup.zig");
 
     // For every FinalizerCallback we'll have 1+ FinalizerCallback.Identity: one
     // for every identity that gets the instance. In most cases, that'll be 1.
@@ -721,10 +755,10 @@ pub const FinalizerCallback = struct {
     // teardowns — V8 may fire the weak callback any time before the Isolate is
     // torn down — and lets the callback safely check the done flag.
     pub const Identity = struct {
-        // The Page that owns the FinalizerCallback this Identity references.
-        // Only safe to dereference when `done == false`. When done is true,
-        // the Page may have been torn down and this pointer is stale.
-        page: *Page,
+        // The PageGroup that owns the FinalizerCallback this Identity
+        // references. Only safe to dereference when `done == false`. When done
+        // is true, the group may have been torn down and this pointer is stale.
+        group: *PageGroup,
 
         // Stable handle to the pool this struct came from. The weak callback
         // reaches the pool through here (not via page/session) so it stays
@@ -740,8 +774,8 @@ pub const FinalizerCallback = struct {
         done: bool = false,
     };
 
-    // Called during Page teardown to force cleanup regardless of identities.
-    pub fn deinit(self: *FinalizerCallback, page: *Page) void {
+    // Called during PageGroup teardown to force cleanup regardless of identities.
+    pub fn deinit(self: *FinalizerCallback, group: *PageGroup) void {
         // Mark all identities as done so stale V8 weak callbacks
         // won't find the wrong FC if identity_key is reused.
         var id = self.identities;
@@ -749,7 +783,7 @@ pub const FinalizerCallback = struct {
             identity.done = true;
             id = identity.next;
         }
-        self.release_ref(self.finalizer_ptr_id, page);
+        self.release_ref(self.finalizer_ptr_id, group);
     }
 };
 

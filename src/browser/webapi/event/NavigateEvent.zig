@@ -20,7 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 
 const Event = @import("../Event.zig");
@@ -119,12 +119,12 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, opts: Options, trusted: bool, 
     return event;
 }
 
-pub fn deinit(self: *NavigateEvent, page: *Page) void {
+pub fn deinit(self: *NavigateEvent, group: *PageGroup) void {
     if (self._info) |info| {
         info.release();
     }
     if (self._form_data) |fd| {
-        fd.releaseRef(page);
+        fd.releaseRef(group);
     }
     for (self._handlers.items) |handler| {
         handler.release();
@@ -141,18 +141,6 @@ fn getNavigationType(self: *const NavigateEvent) []const u8 {
 
 fn getDestination(self: *const NavigateEvent) *NavigationDestination {
     return self._destination;
-}
-
-fn getCanIntercept(self: *const NavigateEvent) bool {
-    return self._can_intercept;
-}
-
-fn getUserInitiated(self: *const NavigateEvent) bool {
-    return self._user_initiated;
-}
-
-fn getHashChange(self: *const NavigateEvent) bool {
-    return self._hash_change;
 }
 
 fn getSignal(self: *const NavigateEvent) *AbortSignal {
@@ -172,10 +160,6 @@ const InfoReturn = union(enum) { value: js.Value.Global, undefined: void };
 fn getInfo(self: *const NavigateEvent) InfoReturn {
     const info = self._info orelse return .undefined;
     return .{ .value = info };
-}
-
-fn getHasUAVisualTransition(self: *const NavigateEvent) bool {
-    return self._has_ua_visual_transition;
 }
 
 fn getSourceElement(self: *const NavigateEvent) ?*Element {
@@ -296,14 +280,14 @@ pub const JsApi = struct {
     pub const constructor = bridge.constructor(NavigateEvent.init, .{});
     pub const navigationType = bridge.accessor(NavigateEvent.getNavigationType, null, .{});
     pub const destination = bridge.accessor(NavigateEvent.getDestination, null, .{});
-    pub const canIntercept = bridge.accessor(NavigateEvent.getCanIntercept, null, .{});
-    pub const userInitiated = bridge.accessor(NavigateEvent.getUserInitiated, null, .{});
-    pub const hashChange = bridge.accessor(NavigateEvent.getHashChange, null, .{});
+    pub const canIntercept = bridge.fastAccessor("_can_intercept", null);
+    pub const userInitiated = bridge.fastAccessor("_user_initiated", null);
+    pub const hashChange = bridge.fastAccessor("_hash_change", null);
     pub const signal = bridge.accessor(NavigateEvent.getSignal, null, .{});
     pub const formData = bridge.accessor(NavigateEvent.getFormData, null, .{});
     pub const downloadRequest = bridge.accessor(NavigateEvent.getDownloadRequest, null, .{});
     pub const info = bridge.accessor(NavigateEvent.getInfo, null, .{});
-    pub const hasUAVisualTransition = bridge.accessor(NavigateEvent.getHasUAVisualTransition, null, .{});
+    pub const hasUAVisualTransition = bridge.fastAccessor("_has_ua_visual_transition", null);
     pub const sourceElement = bridge.accessor(NavigateEvent.getSourceElement, null, .{});
     pub const intercept = bridge.function(NavigateEvent.intercept, .{});
     pub const scroll = bridge.function(NavigateEvent.scroll, .{});

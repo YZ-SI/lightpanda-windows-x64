@@ -21,7 +21,6 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Factory = @import("../Factory.zig");
-const Scheduler = @import("../js/Scheduler.zig");
 
 const Event = @import("Event.zig");
 const EventTarget = @import("EventTarget.zig");
@@ -70,13 +69,8 @@ _event_counts: EventCounts = .{},
 _resource_buffer_size: u32 = DEFAULT_RESOURCE_BUFFER_SIZE,
 _buffer_full_pending: bool = false,
 
-// The owner's task scheduler and its main-world Execution, both set by the
-// owner once its JS context exists (Frame builds the Window, and thus this,
-// before the context) - see attach. Never taken from a caller's Execution: an
-// isolated-world or cross-frame caller's context can be destroyed while we
-// live on.
-_exec: *Execution = undefined,
-_scheduler: *Scheduler = undefined,
+/// The owner's main world, where tasks are scheduled and events fire.
+_exec: js.ExecutionHandle = undefined,
 
 // PerformanceObserver infrastructure. Lives here (rather than on the owning
 // Frame/WorkerGlobalScope) so that both contexts get observers for free.
@@ -106,8 +100,7 @@ pub fn init(factory: *Factory, arena: Allocator) !*Performance {
 }
 
 pub fn attach(self: *Performance, ctx: *js.Context) void {
-    self._exec = &ctx.execution;
-    self._scheduler = &ctx.scheduler;
+    self._exec = ctx.execution.handle();
 }
 
 pub fn asEventTarget(self: *Performance) *EventTarget {
@@ -141,12 +134,10 @@ fn getEventCounts(self: *Performance) *EventCounts {
 pub fn mark(
     self: *Performance,
     name: []const u8,
-    _options: ?Mark.Options,
+    options: ?Mark.Options,
     exec: *const Execution,
 ) !*Mark {
-    const opts = _options orelse Mark.Options{};
-    const start_time = opts.startTime orelse self.now();
-    const m = try Mark.init(name, opts.detail, start_time, exec);
+    const m = try Mark.init(name, options, exec);
     try self.insertOrdered(&self._entries, m._proto);
     try self.notifyObservers(m._proto);
     return m;
@@ -160,78 +151,114 @@ const MeasureOptionsOrStartMark = union(enum) {
 pub fn measure(
     self: *Performance,
     name: []const u8,
-    maybe_options_or_start: ?MeasureOptionsOrStartMark,
-    maybe_end_mark: ?[]const u8,
+    start_or_options: ?MeasureOptionsOrStartMark,
+    end_mark: ?[]const u8,
     exec: *const Execution,
 ) !*Measure {
-    if (maybe_options_or_start) |options_or_start| switch (options_or_start) {
-        .measure_options => |options| {
-            // Get start timestamp.
-            const start_timestamp = blk: {
-                if (options.start) |timestamp_or_mark| {
-                    break :blk switch (timestamp_or_mark) {
-                        .timestamp => |timestamp| timestamp,
-                        .mark => |mark_name| try self.getMarkTime(mark_name),
-                    };
-                }
+    const options: ?Measure.Options, const start_mark: ?[]const u8 = if (start_or_options) |v| switch (v) {
+        .measure_options => |o| .{ o, null },
+        .start_mark => |m| .{ null, m },
+    } else .{ null, null };
 
-                break :blk 0.0;
+    if (options) |o| {
+        if (o.start != null or o.end != null or o.duration != null or o.detail != null) {
+            if (end_mark != null) {
+                return error.TypeError;
+            }
+            if (o.start == null and o.end == null) {
+                return error.TypeError;
+            }
+            if (o.start != null and o.end != null and o.duration != null) {
+                return error.TypeError;
+            }
+        }
+    }
+
+    const end_time = blk: {
+        if (end_mark) |m| {
+            break :blk try self.convertMark(.{ .mark = m }, exec);
+        }
+        if (options) |o| {
+            if (o.end) |e| {
+                break :blk try self.convertMark(e, exec);
+            }
+            if (o.start) |st| if (o.duration) |d| {
+                break :blk try self.convertMark(st, exec) + d;
             };
-
-            // Get end timestamp.
-            const end_timestamp = blk: {
-                if (options.end) |timestamp_or_mark| {
-                    break :blk switch (timestamp_or_mark) {
-                        .timestamp => |timestamp| timestamp,
-                        .mark => |mark_name| try self.getMarkTime(mark_name),
-                    };
-                }
-
-                break :blk self.now();
-            };
-
-            const m = try Measure.init(
-                name,
-                options.detail,
-                start_timestamp,
-                end_timestamp,
-                options.duration,
-                exec,
-            );
-            try self.insertOrdered(&self._entries, m._proto);
-            try self.notifyObservers(m._proto);
-            return m;
-        },
-        .start_mark => |start_mark| {
-            // Get start timestamp.
-            const start_timestamp = try self.getMarkTime(start_mark);
-            // Get end timestamp.
-            const end_timestamp = blk: {
-                if (maybe_end_mark) |mark_name| {
-                    break :blk try self.getMarkTime(mark_name);
-                }
-
-                break :blk self.now();
-            };
-
-            const m = try Measure.init(
-                name,
-                null,
-                start_timestamp,
-                end_timestamp,
-                null,
-                exec,
-            );
-            try self.insertOrdered(&self._entries, m._proto);
-            try self.notifyObservers(m._proto);
-            return m;
-        },
+        }
+        break :blk self.now();
     };
 
-    const m = try Measure.init(name, null, 0.0, self.now(), null, exec);
+    const start_time = blk: {
+        if (options) |o| {
+            if (o.start) |st| {
+                break :blk try self.convertMark(st, exec);
+            }
+            if (o.duration) |d| if (o.end) |e| {
+                break :blk try self.convertMark(e, exec) - d;
+            };
+        }
+        if (start_mark) |m| {
+            break :blk try self.convertMark(.{ .mark = m }, exec);
+        }
+        break :blk 0.0;
+    };
+
+    const detail = if (options) |o| o.detail else null;
+    const m = try Measure.init(name, detail, start_time, end_time, exec);
     try self.insertOrdered(&self._entries, m._proto);
     try self.notifyObservers(m._proto);
     return m;
+}
+
+fn convertMark(self: *const Performance, mark_or_timestamp: Measure.Options.TimestampOrMark, exec: *const Execution) !f64 {
+    const name = switch (mark_or_timestamp) {
+        .timestamp => |t| return nonNegative(t),
+        .mark => |n| n,
+    };
+
+    // The most recent mark of that name. Marks come first, like Chrome: only
+    // a worker can have one named after a timing attribute.
+    var i = self._entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = self._entries.items[i];
+        if (entry._type == .mark and std.mem.eql(u8, entry._name, name)) {
+            return entry._start_time;
+        }
+    }
+
+    const attribute = std.meta.stringToEnum(PerformanceTiming.Attribute, name) orelse {
+        return error.SyntaxError;
+    };
+    if (exec.js.global != .frame) {
+        return error.TypeError;
+    }
+    if (attribute == .navigationStart) {
+        return 0;
+    }
+    const end_time = self._timing.value(attribute);
+    if (end_time == 0) {
+        return error.InvalidAccessError;
+    }
+    return end_time - self._timing.value(.navigationStart);
+}
+
+fn nonNegative(timestamp: f64) !f64 {
+    if (timestamp < 0.0) {
+        return error.TypeError;
+    }
+    return timestamp;
+}
+
+// A detail is structured-cloned into the entry; null stays null.
+fn cloneDetail(maybe_detail: ?js.Value) !?js.Value.Global {
+    const detail = maybe_detail orelse return null;
+    if (detail.isNullOrUndefined()) {
+        return null;
+    }
+    const clone = try detail.structuredClone();
+    return try clone.persist();
 }
 
 fn clearMarks(self: *Performance, mark_name: ?[]const u8) void {
@@ -577,50 +604,6 @@ pub fn filterEntriesByName(arena: Allocator, list: []const *Entry, name: []const
     return result.items;
 }
 
-fn getMarkTime(self: *const Performance, mark_name: []const u8) !f64 {
-    for (self._entries.items) |entry| {
-        if (entry._type == .mark and std.mem.eql(u8, entry._name, mark_name)) {
-            return entry._start_time;
-        }
-    }
-
-    // PerformanceTiming attribute names are valid start/end marks per the
-    // W3C User Timing Level 2 spec. All are relative to navigationStart (= 0).
-    // https://www.w3.org/TR/user-timing/#dom-performance-measure
-    //
-    // `navigationStart` is an equivalent to 0.
-    // Others are dependant to request arrival, end of request etc, but we
-    // return a dummy 0 value for now.
-    const navigation_timing_marks = std.StaticStringMap(void).initComptime(.{
-        .{ "navigationStart", {} },
-        .{ "unloadEventStart", {} },
-        .{ "unloadEventEnd", {} },
-        .{ "redirectStart", {} },
-        .{ "redirectEnd", {} },
-        .{ "fetchStart", {} },
-        .{ "domainLookupStart", {} },
-        .{ "domainLookupEnd", {} },
-        .{ "connectStart", {} },
-        .{ "connectEnd", {} },
-        .{ "secureConnectionStart", {} },
-        .{ "requestStart", {} },
-        .{ "responseStart", {} },
-        .{ "responseEnd", {} },
-        .{ "domLoading", {} },
-        .{ "domInteractive", {} },
-        .{ "domContentLoadedEventStart", {} },
-        .{ "domContentLoadedEventEnd", {} },
-        .{ "domComplete", {} },
-        .{ "loadEventStart", {} },
-        .{ "loadEventEnd", {} },
-    });
-    if (navigation_timing_marks.has(mark_name)) {
-        return 0;
-    }
-
-    return error.SyntaxError; // Mark not found
-}
-
 pub fn registerObserver(self: *Performance, observer: *PerformanceObserver) !void {
     for (self._observers.items) |o| {
         if (o == observer) {
@@ -672,15 +655,16 @@ fn hasObserverFor(self: *const Performance, kind: Entry.Type.Enum) bool {
 // The event is queued rather than fired inline: addResource runs from the
 // HTTP layer, with no JS on the stack.
 fn scheduleBufferFull(self: *Performance) !void {
+    const exec = self._exec.get() orelse return;
     if (self._buffer_full_pending) {
         return;
     }
-    if (self._exec.hasDirectListeners(self.asEventTarget(), BUFFER_FULL) == false) {
+    if (exec.hasDirectListeners(self.asEventTarget(), BUFFER_FULL) == false) {
         return;
     }
     self._buffer_full_pending = true;
 
-    return self._scheduler.add(
+    return exec._scheduler.add(
         self,
         struct {
             fn run(_self: *anyopaque) anyerror!?u32 {
@@ -703,7 +687,7 @@ fn fireBufferFull(self: *Performance) !void {
     while (secondary.items.len > 0) {
         const excess_before = secondary.items.len;
         if (self.canAddResource() == false) {
-            const exec = self._exec;
+            const exec = self._exec.get() orelse return;
             const event = try Event.initTrusted(.wrap(BUFFER_FULL), .{}, exec.page);
             try exec.dispatch(self.asEventTarget(), event, .{
                 .context = "Performance.bufferfull",
@@ -727,12 +711,15 @@ fn fireBufferFull(self: *Performance) !void {
 }
 
 pub fn scheduleDelivery(self: *Performance) !void {
+    // The observers are notified from a task of the owner, which another frame
+    // can outlive while it keeps this object: nothing to notify then.
+    const exec = self._exec.get() orelse return;
     if (self._delivery_scheduled) {
         return;
     }
     self._delivery_scheduled = true;
 
-    return self._scheduler.add(
+    return exec._scheduler.add(
         self,
         struct {
             fn run(_self: *anyopaque) anyerror!?u32 {
@@ -893,10 +880,6 @@ pub const Entry = struct {
         };
     };
 
-    fn getDuration(self: *const Entry) f64 {
-        return self._duration;
-    }
-
     fn getEntryType(self: *const Entry) []const u8 {
         return switch (self._type) {
             else => |t| @tagName(t),
@@ -905,10 +888,6 @@ pub const Entry = struct {
 
     pub fn getName(self: *const Entry) []const u8 {
         return self._name;
-    }
-
-    fn getStartTime(self: *const Entry) f64 {
-        return self._start_time;
     }
 
     pub fn toJSON(self: *const Entry) struct {
@@ -933,9 +912,9 @@ pub const Entry = struct {
             pub var class_id: bridge.ClassId = undefined;
         };
         pub const name = bridge.accessor(Entry.getName, null, .{});
-        pub const duration = bridge.accessor(Entry.getDuration, null, .{});
+        pub const duration = bridge.fastAccessor("_duration", null);
         pub const entryType = bridge.accessor(Entry.getEntryType, null, .{});
-        pub const startTime = bridge.accessor(Entry.getStartTime, null, .{});
+        pub const startTime = bridge.fastAccessor("_start_time", null);
         pub const toJSON = bridge.function(Entry.toJSON, .{});
     };
 };
@@ -951,12 +930,15 @@ const Mark = struct {
         startTime: ?f64 = null,
     };
 
-    pub fn init(name: []const u8, maybe_detail: ?js.Value, start_time: f64, exec: *const Execution) !*Mark {
-        if (start_time < 0.0) {
-            return error.TypeError;
+    // https://w3c.github.io/user-timing/#the-performancemark-constructor
+    // Not in the timeline: performance.mark() adds it.
+    pub fn init(name: []const u8, maybe_options: ?Options, exec: *const Execution) !*Mark {
+        if (exec.js.global == .frame and std.meta.stringToEnum(PerformanceTiming.Attribute, name) != null) {
+            return error.SyntaxError;
         }
-
-        const detail = if (maybe_detail) |d| try d.persist() else null;
+        const options = maybe_options orelse Options{};
+        const start_time = if (options.startTime) |t| try nonNegative(t) else exec.performance().now();
+        const detail = try cloneDetail(options.detail);
         const m = try exec._factory.chained(.{
             Entry{
                 ._start_time = start_time,
@@ -983,6 +965,7 @@ const Mark = struct {
             pub const name = "PerformanceMark";
             pub var class_id: bridge.ClassId = undefined;
         };
+        pub const constructor = bridge.constructor(Mark.init, .{});
         pub const detail = bridge.accessor(Mark.getDetail, null, .{});
     };
 };
@@ -1005,24 +988,19 @@ const Measure = struct {
         };
     };
 
-    pub fn init(
+    fn init(
         name: []const u8,
         maybe_detail: ?js.Value,
-        start_timestamp: f64,
-        end_timestamp: f64,
-        maybe_duration: ?f64,
+        start_time: f64,
+        end_time: f64,
         exec: *const Execution,
     ) !*Measure {
-        const duration = maybe_duration orelse (end_timestamp - start_timestamp);
-        if (duration < 0.0) {
-            return error.TypeError;
-        }
-
-        const detail = if (maybe_detail) |d| try d.persist() else null;
+        const detail = try cloneDetail(maybe_detail);
         const m = try exec._factory.chained(.{
             Entry{
-                ._start_time = start_timestamp,
-                ._duration = duration,
+                ._start_time = start_time,
+                // Negative when the end is before the start.
+                ._duration = end_time - start_time,
                 ._name = try exec.dupeString(name),
                 ._type = undefined,
             },
@@ -1100,69 +1078,9 @@ const ResourceTiming = struct {
         return 0;
     }
 
-    fn getRedirectStart(self: *const ResourceTiming) f64 {
-        return self._redirect_start;
-    }
-
-    fn getRedirectEnd(self: *const ResourceTiming) f64 {
-        return self._redirect_end;
-    }
-
-    fn getFetchStart(self: *const ResourceTiming) f64 {
-        return self._fetch_start;
-    }
-
-    fn getDomainLookupStart(self: *const ResourceTiming) f64 {
-        return self._domain_lookup_start;
-    }
-
-    fn getDomainLookupEnd(self: *const ResourceTiming) f64 {
-        return self._domain_lookup_end;
-    }
-
-    fn getConnectStart(self: *const ResourceTiming) f64 {
-        return self._connect_start;
-    }
-
-    fn getConnectEnd(self: *const ResourceTiming) f64 {
-        return self._connect_end;
-    }
-
-    fn getSecureConnectionStart(self: *const ResourceTiming) f64 {
-        return self._secure_connection_start;
-    }
-
-    fn getRequestStart(self: *const ResourceTiming) f64 {
-        return self._request_start;
-    }
-
-    fn getResponseStart(self: *const ResourceTiming) f64 {
-        return self._response_start;
-    }
-
-    fn getResponseEnd(self: *const ResourceTiming) f64 {
-        return self._response_end;
-    }
-
     fn getFirstInterimResponseStart(_: *const ResourceTiming) f64 {
         // 1xx are consumed by libcurl
         return 0;
-    }
-
-    fn getFinalResponseHeadersStart(self: *const ResourceTiming) f64 {
-        return self._response_start;
-    }
-
-    fn getTransferSize(self: *const ResourceTiming) u64 {
-        return self._transfer_size;
-    }
-
-    fn getEncodedBodySize(self: *const ResourceTiming) u64 {
-        return self._encoded_body_size;
-    }
-
-    fn getDecodedBodySize(self: *const ResourceTiming) u64 {
-        return self._decoded_body_size;
     }
 
     fn getResponseStatus(self: *const ResourceTiming) u16 {
@@ -1250,22 +1168,22 @@ const ResourceTiming = struct {
         pub const nextHopProtocol = bridge.accessor(ResourceTiming.getNextHopProtocol, null, .{});
         pub const deliveryType = bridge.accessor(ResourceTiming.getDeliveryType, null, .{});
         pub const workerStart = bridge.accessor(ResourceTiming.getWorkerStart, null, .{});
-        pub const redirectStart = bridge.accessor(ResourceTiming.getRedirectStart, null, .{});
-        pub const redirectEnd = bridge.accessor(ResourceTiming.getRedirectEnd, null, .{});
-        pub const fetchStart = bridge.accessor(ResourceTiming.getFetchStart, null, .{});
-        pub const domainLookupStart = bridge.accessor(ResourceTiming.getDomainLookupStart, null, .{});
-        pub const domainLookupEnd = bridge.accessor(ResourceTiming.getDomainLookupEnd, null, .{});
-        pub const connectStart = bridge.accessor(ResourceTiming.getConnectStart, null, .{});
-        pub const connectEnd = bridge.accessor(ResourceTiming.getConnectEnd, null, .{});
-        pub const secureConnectionStart = bridge.accessor(ResourceTiming.getSecureConnectionStart, null, .{});
-        pub const requestStart = bridge.accessor(ResourceTiming.getRequestStart, null, .{});
-        pub const responseStart = bridge.accessor(ResourceTiming.getResponseStart, null, .{});
+        pub const redirectStart = bridge.fastAccessor("_redirect_start", null);
+        pub const redirectEnd = bridge.fastAccessor("_redirect_end", null);
+        pub const fetchStart = bridge.fastAccessor("_fetch_start", null);
+        pub const domainLookupStart = bridge.fastAccessor("_domain_lookup_start", null);
+        pub const domainLookupEnd = bridge.fastAccessor("_domain_lookup_end", null);
+        pub const connectStart = bridge.fastAccessor("_connect_start", null);
+        pub const connectEnd = bridge.fastAccessor("_connect_end", null);
+        pub const secureConnectionStart = bridge.fastAccessor("_secure_connection_start", null);
+        pub const requestStart = bridge.fastAccessor("_request_start", null);
+        pub const responseStart = bridge.fastAccessor("_response_start", null);
         pub const firstInterimResponseStart = bridge.accessor(ResourceTiming.getFirstInterimResponseStart, null, .{});
-        pub const finalResponseHeadersStart = bridge.accessor(ResourceTiming.getFinalResponseHeadersStart, null, .{});
-        pub const responseEnd = bridge.accessor(ResourceTiming.getResponseEnd, null, .{});
-        pub const transferSize = bridge.accessor(ResourceTiming.getTransferSize, null, .{});
-        pub const encodedBodySize = bridge.accessor(ResourceTiming.getEncodedBodySize, null, .{});
-        pub const decodedBodySize = bridge.accessor(ResourceTiming.getDecodedBodySize, null, .{});
+        pub const finalResponseHeadersStart = bridge.fastAccessor("_response_start", null);
+        pub const responseEnd = bridge.fastAccessor("_response_end", null);
+        pub const transferSize = bridge.fastAccessor("_transfer_size", null);
+        pub const encodedBodySize = bridge.fastAccessor("_encoded_body_size", null);
+        pub const decodedBodySize = bridge.fastAccessor("_decoded_body_size", null);
         pub const responseStatus = bridge.accessor(ResourceTiming.getResponseStatus, null, .{});
         pub const contentType = bridge.accessor(ResourceTiming.getContentType, null, .{});
         pub const contentEncoding = bridge.accessor(ResourceTiming.getContentEncoding, null, .{});
@@ -1302,30 +1220,6 @@ const NavigationTiming = struct {
 
     fn getUnloadEventEnd(_: *const NavigationTiming) f64 {
         return 0;
-    }
-
-    fn getDomInteractive(self: *const NavigationTiming) f64 {
-        return self._dom_interactive;
-    }
-
-    fn getDomContentLoadedEventStart(self: *const NavigationTiming) f64 {
-        return self._dom_content_loaded_event_start;
-    }
-
-    fn getDomContentLoadedEventEnd(self: *const NavigationTiming) f64 {
-        return self._dom_content_loaded_event_end;
-    }
-
-    fn getDomComplete(self: *const NavigationTiming) f64 {
-        return self._dom_complete;
-    }
-
-    fn getLoadEventStart(self: *const NavigationTiming) f64 {
-        return self._load_event_start;
-    }
-
-    fn getLoadEventEnd(self: *const NavigationTiming) f64 {
-        return self._load_event_end;
     }
 
     fn getType(self: *const NavigationTiming) []const u8 {
@@ -1427,25 +1321,97 @@ const NavigationTiming = struct {
 
         pub const unloadEventStart = bridge.accessor(NavigationTiming.getUnloadEventStart, null, .{});
         pub const unloadEventEnd = bridge.accessor(NavigationTiming.getUnloadEventEnd, null, .{});
-        pub const domInteractive = bridge.accessor(NavigationTiming.getDomInteractive, null, .{});
-        pub const domContentLoadedEventStart = bridge.accessor(NavigationTiming.getDomContentLoadedEventStart, null, .{});
-        pub const domContentLoadedEventEnd = bridge.accessor(NavigationTiming.getDomContentLoadedEventEnd, null, .{});
-        pub const domComplete = bridge.accessor(NavigationTiming.getDomComplete, null, .{});
-        pub const loadEventStart = bridge.accessor(NavigationTiming.getLoadEventStart, null, .{});
-        pub const loadEventEnd = bridge.accessor(NavigationTiming.getLoadEventEnd, null, .{});
+        pub const domInteractive = bridge.fastAccessor("_dom_interactive", null);
+        pub const domContentLoadedEventStart = bridge.fastAccessor("_dom_content_loaded_event_start", null);
+        pub const domContentLoadedEventEnd = bridge.fastAccessor("_dom_content_loaded_event_end", null);
+        pub const domComplete = bridge.fastAccessor("_dom_complete", null);
+        pub const loadEventStart = bridge.fastAccessor("_load_event_start", null);
+        pub const loadEventEnd = bridge.fastAccessor("_load_event_end", null);
         pub const @"type" = bridge.accessor(NavigationTiming.getType, null, .{});
         pub const redirectCount = bridge.accessor(NavigationTiming.getRedirectCount, null, .{});
         pub const toJSON = bridge.function(NavigationTiming.toJSON, .{});
     };
 };
 
-/// PerformanceTiming — Navigation Timing Level 1 (legacy, but widely used).
-/// https://developer.mozilla.org/en-US/docs/Web/API/PerformanceTiming
-/// All properties return 0 as stub values; the object must not be undefined
-/// so that scripts accessing performance.timing.navigationStart don't crash.
+// Navigation Timing Level 1: the document's NavigationTiming in Unix epoch
+// milliseconds, 0 for a step that hasn't happened (or isn't exposed).
+// https://w3c.github.io/navigation-timing/#performancetiming
 pub const PerformanceTiming = struct {
     // Padding to avoid zero-size struct, which causes identity_map pointer collisions.
     _pad: bool = false,
+
+    const Attribute = enum {
+        navigationStart,
+        unloadEventStart,
+        unloadEventEnd,
+        redirectStart,
+        redirectEnd,
+        fetchStart,
+        domainLookupStart,
+        domainLookupEnd,
+        connectStart,
+        connectEnd,
+        secureConnectionStart,
+        requestStart,
+        responseStart,
+        responseEnd,
+        domLoading,
+        domInteractive,
+        domContentLoadedEventStart,
+        domContentLoadedEventEnd,
+        domComplete,
+        loadEventStart,
+        loadEventEnd,
+    };
+
+    fn value(self: *const PerformanceTiming, attribute: Attribute) f64 {
+        const performance: *const Performance = @alignCast(@fieldParentPtr("_timing", self));
+        const origin = @floor(performance.getTimeOrigin());
+        if (attribute == .navigationStart) {
+            return origin;
+        }
+        const nt = performance._navigation_timing orelse return 0;
+        const rt = nt._proto;
+        // The fetch steps all happened once there's a NavigationTiming, even
+        // one that reads 0 for landing on the time origin. A 0 elsewhere is a
+        // step that hasn't happened, or isn't exposed.
+        const since_origin = switch (attribute) {
+            .navigationStart => unreachable,
+            .fetchStart => return @floor(origin + rt._fetch_start),
+            .domainLookupStart => return @floor(origin + rt._domain_lookup_start),
+            .domainLookupEnd => return @floor(origin + rt._domain_lookup_end),
+            .connectStart => return @floor(origin + rt._connect_start),
+            .connectEnd => return @floor(origin + rt._connect_end),
+            .requestStart => return @floor(origin + rt._request_start),
+            .responseStart => return @floor(origin + rt._response_start),
+            .responseEnd => return @floor(origin + rt._response_end),
+            // Parsing starts with the response.
+            .domLoading => return @floor(origin + rt._response_start),
+            // The previous document's unload isn't timed.
+            .unloadEventStart, .unloadEventEnd => 0,
+            .redirectStart => rt._redirect_start,
+            .redirectEnd => rt._redirect_end,
+            .secureConnectionStart => rt._secure_connection_start,
+            .domInteractive => nt._dom_interactive,
+            .domContentLoadedEventStart => nt._dom_content_loaded_event_start,
+            .domContentLoadedEventEnd => nt._dom_content_loaded_event_end,
+            .domComplete => nt._dom_complete,
+            .loadEventStart => nt._load_event_start,
+            .loadEventEnd => nt._load_event_end,
+        };
+        if (since_origin == 0) {
+            return 0;
+        }
+        return @floor(origin + since_origin);
+    }
+
+    fn getter(comptime attribute: Attribute) fn (*const PerformanceTiming) f64 {
+        return struct {
+            fn get(self: *const PerformanceTiming) f64 {
+                return self.value(attribute);
+            }
+        }.get;
+    }
 
     pub const JsApi = struct {
         pub const bridge = js.Bridge(PerformanceTiming);
@@ -1453,30 +1419,29 @@ pub const PerformanceTiming = struct {
         pub const Meta = struct {
             pub const name = "PerformanceTiming";
             pub var class_id: bridge.ClassId = undefined;
-            pub const empty_with_no_proto = true;
         };
 
-        pub const navigationStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const unloadEventStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const unloadEventEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const redirectStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const redirectEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const fetchStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domainLookupStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domainLookupEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const connectStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const connectEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const secureConnectionStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const requestStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const responseStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const responseEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domLoading = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domInteractive = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domContentLoadedEventStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domContentLoadedEventEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domComplete = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const loadEventStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const loadEventEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
+        pub const navigationStart = bridge.accessor(getter(.navigationStart), null, .{});
+        pub const unloadEventStart = bridge.accessor(getter(.unloadEventStart), null, .{});
+        pub const unloadEventEnd = bridge.accessor(getter(.unloadEventEnd), null, .{});
+        pub const redirectStart = bridge.accessor(getter(.redirectStart), null, .{});
+        pub const redirectEnd = bridge.accessor(getter(.redirectEnd), null, .{});
+        pub const fetchStart = bridge.accessor(getter(.fetchStart), null, .{});
+        pub const domainLookupStart = bridge.accessor(getter(.domainLookupStart), null, .{});
+        pub const domainLookupEnd = bridge.accessor(getter(.domainLookupEnd), null, .{});
+        pub const connectStart = bridge.accessor(getter(.connectStart), null, .{});
+        pub const connectEnd = bridge.accessor(getter(.connectEnd), null, .{});
+        pub const secureConnectionStart = bridge.accessor(getter(.secureConnectionStart), null, .{});
+        pub const requestStart = bridge.accessor(getter(.requestStart), null, .{});
+        pub const responseStart = bridge.accessor(getter(.responseStart), null, .{});
+        pub const responseEnd = bridge.accessor(getter(.responseEnd), null, .{});
+        pub const domLoading = bridge.accessor(getter(.domLoading), null, .{});
+        pub const domInteractive = bridge.accessor(getter(.domInteractive), null, .{});
+        pub const domContentLoadedEventStart = bridge.accessor(getter(.domContentLoadedEventStart), null, .{});
+        pub const domContentLoadedEventEnd = bridge.accessor(getter(.domContentLoadedEventEnd), null, .{});
+        pub const domComplete = bridge.accessor(getter(.domComplete), null, .{});
+        pub const loadEventStart = bridge.accessor(getter(.loadEventStart), null, .{});
+        pub const loadEventEnd = bridge.accessor(getter(.loadEventEnd), null, .{});
     };
 };
 

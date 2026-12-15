@@ -21,7 +21,7 @@
 const std = @import("std");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const Bus = @import("dsp/Bus.zig");
 const Timeline = @import("dsp/Timeline.zig");
@@ -80,8 +80,8 @@ pub fn acquireRef(self: *AudioParam) void {
     self._context.acquireRef();
 }
 
-pub fn releaseRef(self: *AudioParam, page: *Page) void {
-    self._context.releaseRef(page);
+pub fn releaseRef(self: *AudioParam, group: *PageGroup) void {
+    self._context.releaseRef(group);
 }
 
 // For a node's options dictionary: the initial value, as if set before any
@@ -140,18 +140,6 @@ fn setAutomationRate(self: *AudioParam, value: []const u8) !void {
         return error.InvalidStateError;
     }
     self._rate = rate;
-}
-
-fn getDefaultValue(self: *const AudioParam) f32 {
-    return self._default;
-}
-
-fn getMinValue(self: *const AudioParam) f32 {
-    return self._min;
-}
-
-fn getMaxValue(self: *const AudioParam) f32 {
-    return self._max;
 }
 
 fn setValueAtTime(self: *AudioParam, value: f32, start_time: f64) !*AudioParam {
@@ -358,9 +346,9 @@ pub const JsApi = struct {
 
     pub const value = bridge.accessor(AudioParam.getValue, AudioParam.setValue, .{});
     pub const automationRate = bridge.accessor(AudioParam.getAutomationRate, AudioParam.setAutomationRate, .{});
-    pub const defaultValue = bridge.accessor(AudioParam.getDefaultValue, null, .{});
-    pub const minValue = bridge.accessor(AudioParam.getMinValue, null, .{});
-    pub const maxValue = bridge.accessor(AudioParam.getMaxValue, null, .{});
+    pub const defaultValue = bridge.fastAccessor("_default", null);
+    pub const minValue = bridge.fastAccessor("_min", null);
+    pub const maxValue = bridge.fastAccessor("_max", null);
     pub const setValueAtTime = bridge.function(AudioParam.setValueAtTime, .{});
     pub const linearRampToValueAtTime = bridge.function(AudioParam.linearRampToValueAtTime, .{});
     pub const exponentialRampToValueAtTime = bridge.function(AudioParam.exponentialRampToValueAtTime, .{});

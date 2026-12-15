@@ -21,7 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const Node = @import("../Node.zig");
 const Event = @import("../Event.zig");
@@ -114,12 +114,12 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, _opts: ?Options, trusted: bool
     return event;
 }
 
-pub fn deinit(self: *InputEvent, page: *Page) void {
+pub fn deinit(self: *InputEvent, group: *PageGroup) void {
     if (self._data_transfer) |dt| {
-        dt.releaseRef(page);
+        dt.releaseRef(group);
     }
     for (self._target_ranges) |range| {
-        range.asAbstractRange().releaseRef(page);
+        range.asAbstractRange().releaseRef(group);
     }
 }
 
@@ -137,10 +137,6 @@ fn getDataTransfer(self: *const InputEvent) ?*DataTransfer {
 
 fn getInputType(self: *const InputEvent) []const u8 {
     return self._input_type;
-}
-
-fn getIsComposing(self: *const InputEvent) bool {
-    return self._is_composing;
 }
 
 fn getTargetRanges(self: *InputEvent, frame: *Frame) ![]const *StaticRange {
@@ -197,7 +193,7 @@ pub const JsApi = struct {
     pub const data = bridge.accessor(InputEvent.getData, null, .{});
     pub const dataTransfer = bridge.accessor(InputEvent.getDataTransfer, null, .{});
     pub const inputType = bridge.accessor(InputEvent.getInputType, null, .{});
-    pub const isComposing = bridge.accessor(InputEvent.getIsComposing, null, .{});
+    pub const isComposing = bridge.fastAccessor("_is_composing", null);
     pub const getTargetRanges = bridge.function(InputEvent.getTargetRanges, .{});
 };
 
